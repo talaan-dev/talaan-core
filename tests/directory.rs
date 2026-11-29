@@ -996,3 +996,306 @@ fn failed_logins_on_a_cluster_follower_lock_the_account_through_the_leader() {
         Err(DirError::Throttled { .. })
     ));
 }
+
+fn search_one(d: &Directory, who: &Principal, base: &str, attrs: &[&str]) -> Entry {
+    let attrs: Vec<String> = attrs.iter().map(|a| a.to_string()).collect();
+    d.search(who, base, Scope::Base, &all(), &attrs, None)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("{base} not found"))
+}
+
+#[test]
+fn subschema_entry_and_root_dse() {
+    let (_, d) = dir_with(|d| d);
+    let anon = Principal::Anonymous;
+    // Clients ask for it by name or with "+" (e.g. `ldapsearch -b "" -s base +`).
+    for ask in [&["subschemaSubentry"][..], &["+"][..]] {
+        let dse = search_one(&d, &anon, "", ask);
+        assert_eq!(
+            dse.get("subschemaSubentry").unwrap(),
+            &["cn=Subschema".to_string()]
+        );
+    }
+    assert!(
+        search_one(&d, &anon, "", &[])
+            .get("namingContexts")
+            .is_some(),
+        "root DSE unchanged"
+    );
+    // Anyone may read the schema; its definitions are operational, returned when asked for.
+    let s = search_one(
+        &d,
+        &anon,
+        "cn=subschema",
+        &["attributeTypes", "objectClasses"],
+    );
+    assert!(
+        s.get("attributeTypes")
+            .unwrap()
+            .iter()
+            .any(|a| a.contains("NAME 'mail'"))
+    );
+    assert!(
+        s.get("objectClasses")
+            .unwrap()
+            .iter()
+            .any(|o| o.contains("NAME 'inetOrgPerson'"))
+    );
+    let plain = search_one(&d, &anon, "CN=Subschema", &[]);
+    assert!(plain.get("attributeTypes").is_none());
+    assert!(plain.has_value("objectClass", "subschema"));
+    let f = talaan_core::domain::filter::parse("(objectClass=subschema)").unwrap();
+    assert_eq!(
+        d.search(&anon, "cn=subschema", Scope::Base, &f, &[], None)
+            .unwrap()
+            .len(),
+        1
+    );
+    // It is not part of the tree.
+    let tree = d
+        .search(&admin(), "dc=x", Scope::Sub, &all(), &[], None)
+        .unwrap();
+    assert!(
+        !tree
+            .iter()
+            .any(|e| e.dn.eq_ignore_ascii_case("cn=subschema"))
+    );
+}
+
+#[test]
+fn computed_operational_attributes() {
+    let rules = vec![AclRule::new("dc=x", "self", &["read"], None).unwrap()];
+    let (_, d) = dir_with(|d| d.with_acl(rules, false));
+    let a = admin();
+    d.add(&a, person("boss")).unwrap();
+    d.add(&a, person("ann")).unwrap();
+    d.add(
+        &a,
+        Entry::new("cn=laptop,uid=boss,ou=people,dc=x")
+            .with("objectClass", &["device"])
+            .with("cn", &["laptop"]),
+    )
+    .unwrap();
+    let ops = [
+        "entryDN",
+        "hasSubordinates",
+        "numSubordinates",
+        "structuralObjectClass",
+        "subschemaSubentry",
+    ];
+    let p = search_one(&d, &a, "ou=people,dc=x", &ops);
+    assert_eq!(p.get("numSubordinates").unwrap(), &["2".to_string()]);
+    assert_eq!(p.get("hasSubordinates").unwrap(), &["TRUE".to_string()]);
+    assert_eq!(
+        p.get("structuralObjectClass").unwrap(),
+        &["organizationalUnit".to_string()]
+    );
+    assert_eq!(
+        p.get("subschemaSubentry").unwrap(),
+        &["cn=Subschema".to_string()]
+    );
+    assert_eq!(p.get("entryDN").unwrap(), std::slice::from_ref(&p.dn));
+    let boss = search_one(&d, &a, "uid=boss,ou=people,dc=x", &["+"]);
+    assert_eq!(
+        boss.get("structuralObjectClass").unwrap(),
+        &["inetOrgPerson".to_string()]
+    );
+    assert_eq!(boss.get("numSubordinates").unwrap(), &["1".to_string()]);
+    // Not returned unless asked for.
+    assert!(
+        search_one(&d, &a, "uid=boss,ou=people,dc=x", &[])
+            .get("entryDN")
+            .is_none()
+    );
+    // Counts include only what the requester may read: boss sees his own entry, not the laptop.
+    let me = d
+        .bind(
+            &Client::default(),
+            "uid=boss,ou=people,dc=x",
+            "boss-password",
+        )
+        .unwrap();
+    let mine = search_one(
+        &d,
+        &me,
+        "uid=boss,ou=people,dc=x",
+        &["numSubordinates", "hasSubordinates"],
+    );
+    assert_eq!(mine.get("numSubordinates").unwrap(), &["0".to_string()]);
+    assert_eq!(mine.get("hasSubordinates").unwrap(), &["FALSE".to_string()]);
+    // Filters can use them; nobody can write them.
+    let f = talaan_core::domain::filter::parse("(hasSubordinates=TRUE)").unwrap();
+    let parents = d
+        .search(&a, "ou=people,dc=x", Scope::Sub, &f, &[], None)
+        .unwrap();
+    assert_eq!(
+        parents.iter().map(|e| e.dn.as_str()).collect::<Vec<_>>(),
+        ["ou=people,dc=x", "uid=boss,ou=people,dc=x"]
+    );
+    assert!(matches!(
+        d.modify(
+            &a,
+            "uid=ann,ou=people,dc=x",
+            &[Modification::Replace("entryDN".into(), vec!["x".into()])]
+        ),
+        Err(DirError::Unwilling(_))
+    ));
+}
+
+fn nested_world(nested: bool, rules: Vec<AclRule>) -> Directory {
+    let (_, d) = dir_with(|d| d.with_nested_groups(nested).with_acl(rules, true));
+    let a = admin();
+    d.add(&a, person("ann")).unwrap();
+    d.add(&a, person("bob")).unwrap();
+    let g = |cn: &str, members: &[&str]| {
+        Entry::new(format!("cn={cn},ou=groups,dc=x"))
+            .with("objectClass", &["groupOfNames"])
+            .with("cn", &[cn])
+            .with("member", members)
+    };
+    // ann ∈ devs ∈ staff ∈ everyone ∈ staff (a cycle on purpose).
+    d.add(&a, g("devs", &["uid=ann,ou=people,dc=x"])).unwrap();
+    d.add(&a, g("staff", &["cn=devs,ou=groups,dc=x"])).unwrap();
+    d.add(&a, g("everyone", &["cn=staff,ou=groups,dc=x"]))
+        .unwrap();
+    d.modify(
+        &a,
+        "cn=staff,ou=groups,dc=x",
+        &[Modification::Add(
+            "member".into(),
+            vec!["cn=everyone,ou=groups,dc=x".into()],
+        )],
+    )
+    .unwrap();
+    d
+}
+
+#[test]
+fn nested_groups_in_member_of_and_filters() {
+    let a = admin();
+    let flat = nested_world(false, vec![]);
+    assert_eq!(
+        flat.groups_of("uid=ann,ou=people,dc=x", false).unwrap(),
+        ["cn=devs,ou=groups,dc=x"]
+    );
+    let m = search_one(&flat, &a, "uid=ann,ou=people,dc=x", &["memberOf"]);
+    assert_eq!(
+        m.get("memberOf").unwrap().len(),
+        1,
+        "off by default: direct groups only"
+    );
+
+    let d = nested_world(true, vec![]);
+    let mut got = d.groups_of("uid=ann,ou=people,dc=x", true).unwrap();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "cn=devs,ou=groups,dc=x",
+            "cn=everyone,ou=groups,dc=x",
+            "cn=staff,ou=groups,dc=x"
+        ],
+        "cycle-safe"
+    );
+    let m = search_one(&d, &a, "uid=ann,ou=people,dc=x", &["memberOf"]);
+    assert_eq!(m.get("memberOf").unwrap().len(), 3);
+    let f = talaan_core::domain::filter::parse("(memberOf=cn=everyone,ou=groups,dc=x)").unwrap();
+    let hits = d
+        .search(&a, "ou=people,dc=x", Scope::Sub, &f, &[], None)
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|e| e.dn.as_str()).collect::<Vec<_>>(),
+        ["uid=ann,ou=people,dc=x"]
+    );
+}
+
+#[test]
+fn nested_groups_widen_access_rules_only_when_on() {
+    // A rule for `everyone` lets its members add entries under ou=projects.
+    let rules = || {
+        vec![
+            AclRule::new(
+                "ou=projects,dc=x",
+                "group:cn=everyone,ou=groups,dc=x",
+                &["read", "add"],
+                None,
+            )
+            .unwrap(),
+        ]
+    };
+    let project = |n: &str| {
+        Entry::new(format!("ou={n},ou=projects,dc=x")).with("objectClass", &["organizationalUnit"])
+    };
+    for (nested, allowed) in [(false, false), (true, true)] {
+        let d = nested_world(nested, rules());
+        d.add(
+            &admin(),
+            Entry::new("ou=projects,dc=x").with("objectClass", &["organizationalUnit"]),
+        )
+        .unwrap();
+        let ann = d
+            .bind(&Client::default(), "uid=ann,ou=people,dc=x", "ann-password")
+            .unwrap();
+        let bob = d
+            .bind(&Client::default(), "uid=bob,ou=people,dc=x", "bob-password")
+            .unwrap();
+        assert_eq!(
+            d.add(&ann, project("a")).is_ok(),
+            allowed,
+            "ann via devs ∈ staff ∈ everyone, nested={nested}"
+        );
+        assert_eq!(
+            d.add(&bob, project("b")),
+            Err(DirError::InsufficientAccess),
+            "bob is in no group"
+        );
+    }
+}
+
+#[test]
+fn nested_access_follows_stored_member_forms_and_later_changes() {
+    let rules = vec![
+        AclRule::new(
+            "ou=projects,dc=x",
+            "group:cn=everyone,ou=groups,dc=x",
+            &["read", "add"],
+            None,
+        )
+        .unwrap(),
+    ];
+    let (_, d) = dir_with(|d| d.with_nested_groups(true).with_acl(rules, true));
+    let a = admin();
+    d.add(&a, person("ann")).unwrap();
+    d.add(
+        &a,
+        Entry::new("ou=projects,dc=x").with("objectClass", &["organizationalUnit"]),
+    )
+    .unwrap();
+    let g = |cn: &str, members: &[&str]| {
+        Entry::new(format!("cn={cn},ou=groups,dc=x"))
+            .with("objectClass", &["groupOfNames"])
+            .with("cn", &[cn])
+            .with("member", members)
+    };
+    // The member value is stored with a space and capitals; the parent group still counts.
+    d.add(&a, g("devs", &["uid=ann, ou=People,dc=x"])).unwrap();
+    d.add(&a, g("everyone", &["cn=devs,ou=groups,dc=x"]))
+        .unwrap();
+    let ann = d
+        .bind(&Client::default(), "uid=ann,ou=people,dc=x", "ann-password")
+        .unwrap();
+    let p = |n: &str| {
+        Entry::new(format!("ou={n},ou=projects,dc=x")).with("objectClass", &["organizationalUnit"])
+    };
+    d.add(&ann, p("one")).unwrap();
+    // Leaving the group takes effect at once (the cached membership is dropped on any write).
+    d.modify(
+        &a,
+        "cn=devs,ou=groups,dc=x",
+        &[Modification::Replace("member".into(), vec![])],
+    )
+    .unwrap();
+    assert_eq!(d.add(&ann, p("two")), Err(DirError::InsufficientAccess));
+}

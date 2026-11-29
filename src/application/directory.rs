@@ -10,7 +10,7 @@ use crate::domain::{
     event::{DirectoryEvent, EventKind, PendingEvent},
     filter::Filter,
     limiter::{FailureGuard, RateLimiter},
-    password,
+    password, subschema,
 };
 use std::net::IpAddr;
 use std::sync::{Arc, Condvar, Mutex};
@@ -180,6 +180,10 @@ pub struct Directory {
     consensus: Option<Arc<dyn Consensus>>,
     /// Enforce schema rules (required attributes, value syntax) on writes.
     schema: bool,
+    /// memberOf and access rules follow groups that are members of groups.
+    nested_groups: bool,
+    /// user dn -> (head when computed, normalised nested groups); see nested_groups_of.
+    group_cache: Mutex<std::collections::HashMap<String, (u64, Vec<String>)>>,
     /// Set on replicas: failed logins are reported to the primary.
     failure_reporter: Option<Arc<dyn FailureReporter>>,
     /// The newest sequence number seen, and a signal when it moves (long-poll readers).
@@ -329,11 +333,21 @@ impl Directory {
             clock: now_ms,
             policy,
             schema: true,
+            nested_groups: false,
+            group_cache: Mutex::new(std::collections::HashMap::new()),
             consensus: None,
             failure_reporter: None,
             head_seen: Mutex::new(0),
             advanced: Condvar::new(),
         })
+    }
+
+    /// Follow nested groups: a member of group B, where B is a member of group A, is in A too,
+    /// for `memberOf` (results and filters) and for access rules that name a group. This
+    /// widens access when rules name groups that contain other groups. Off by default.
+    pub fn with_nested_groups(mut self, on: bool) -> Self {
+        self.nested_groups = on;
+        self
     }
 
     pub fn with_api_token(mut self, token: Option<String>) -> Self {
@@ -736,15 +750,53 @@ impl Directory {
     // ---------- access control ----------
 
     fn is_member(&self, group: &str, user: &str) -> bool {
-        let Ok(Some(g)) = self.store.get(group) else {
-            return false;
-        };
-        let uid = dn::rdn(user).filter(|(a, _)| a == "uid").map(|(_, v)| v);
-        ["member", "uniquemember"]
+        let direct = self.store.get(group).ok().flatten().is_some_and(|g| {
+            let uid = dn::rdn(user).filter(|(a, _)| a == "uid").map(|(_, v)| v);
+            ["member", "uniquemember"]
+                .iter()
+                .flat_map(|a| g.get(a).unwrap_or(&[]).iter())
+                .any(|m| dn::normalize(m).is_ok_and(|n| n == user))
+                || uid.is_some_and(|u| g.has_value("memberUid", &u))
+        });
+        // Nested: also through groups that are members of `group` (memberUid stays direct).
+        direct
+            || (self.nested_groups
+                && dn::normalize(group)
+                    .is_ok_and(|group| self.nested_groups_of(user).contains(&group)))
+    }
+
+    /// The normalised groups `user` is in, nested included. Access checks ask this once per
+    /// rule and entry, so the answer is cached per user until the next change to the
+    /// directory (any write moves the head; group membership only changes by writes).
+    fn nested_groups_of(&self, user: &str) -> Vec<String> {
+        let head = self.store.head().unwrap_or(0);
+        {
+            let cache = self.group_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, groups)) = cache.get(user)
+                && *at == head
+            {
+                return groups.clone();
+            }
+        }
+        // Look groups up by the member value as stored too, which may differ from the
+        // normalised form (spaces, case).
+        let shown = self
+            .store
+            .get(user)
+            .ok()
+            .flatten()
+            .map_or_else(|| user.to_string(), |e| e.dn);
+        let groups: Vec<String> = self
+            .groups_at(&shown, user, None, true)
             .iter()
-            .flat_map(|a| g.get(a).unwrap_or(&[]).iter())
-            .any(|m| dn::normalize(m).is_ok_and(|n| n == user))
-            || uid.is_some_and(|u| g.has_value("memberUid", &u))
+            .filter_map(|g| dn::normalize(g).ok())
+            .collect();
+        let mut cache = self.group_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 1024 {
+            cache.clear(); // shortcut: whole-cache reset, fine until thousands of active users
+        }
+        cache.insert(user.to_string(), (head, groups.clone()));
+        groups
     }
 
     fn requester<'a>(who: &'a Principal) -> Requester<'a> {
@@ -829,7 +881,8 @@ impl Directory {
             .with("supportedControl", &[AS_OF_CONTROL_OID, PAGED_RESULTS_OID])
             .with("supportedExtension", &[WHOAMI_OID, PASSWORD_MODIFY_OID])
             .with("vendorName", &["Talaan"])
-            .with("vendorVersion", &[env!("CARGO_PKG_VERSION")]);
+            .with("vendorVersion", &[env!("CARGO_PKG_VERSION")])
+            .with("subschemaSubentry", &[subschema::SUBSCHEMA_DN]);
         e.set("namingContexts", self.suffixes.clone());
         for (k, v) in &self.root_dse_extras {
             let mut cur = e.get(k).map(<[String]>::to_vec).unwrap_or_default();
@@ -944,6 +997,12 @@ impl Directory {
                 vec![]
             });
         }
+        // The subschema entry: readable by anyone, like the root DSE; it has no children.
+        if base == "cn=subschema" {
+            let e = subschema::subschema();
+            let hit = matches!(scope, Scope::Base | Scope::Sub) && filter.matches(&e);
+            return Ok(if hit { vec![select(&e, attrs)] } else { vec![] });
+        }
         if *who == Principal::Anonymous && !self.acl.anonymous_may_read() {
             return Err(DirError::InsufficientAccess);
         }
@@ -975,10 +1034,19 @@ impl Directory {
                 self.store.candidates(&base, scope, filter)?
             }
         };
-        let want_member_of = filter.mentions("memberOf")
-            || attrs
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case("memberOf") || a == "+");
+        let want = |name: &str| {
+            filter.mentions(name)
+                || attrs
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(name) || a == "+")
+        };
+        let want_member_of = want("memberOf");
+        let want_subs = want("hasSubordinates") || want("numSubordinates");
+        let (want_dn, want_soc, want_ssse) = (
+            want("entryDN"),
+            want("structuralObjectClass"),
+            want("subschemaSubentry"),
+        );
         let mut out: Vec<Entry> = candidates
             .into_iter()
             .filter_map(|e| {
@@ -991,18 +1059,76 @@ impl Directory {
                 if want_member_of {
                     self.add_member_of(&mut e, &d, at_seq);
                 }
+                if want_subs {
+                    // Count only children the requester may see, or hidden entries would show.
+                    let n = self.visible_children(who, &d, at_seq);
+                    e.set(
+                        "hasSubordinates",
+                        vec![if n > 0 { "TRUE" } else { "FALSE" }.into()],
+                    );
+                    e.set("numSubordinates", vec![n.to_string()]);
+                }
+                if want_dn {
+                    e.set("entryDN", vec![e.dn.clone()]);
+                }
+                if want_soc {
+                    let classes = e
+                        .get("objectClass")
+                        .map(<[String]>::to_vec)
+                        .unwrap_or_default();
+                    if let Some(c) = subschema::structural_class(&classes) {
+                        e.set("structuralObjectClass", vec![c]);
+                    }
+                }
+                if want_ssse {
+                    e.set("subschemaSubentry", vec![subschema::SUBSCHEMA_DN.into()]);
+                }
                 filter.matches(&e).then(|| select(&e, attrs))
             })
             .collect();
         out.sort_by(|a, b| a.dn.len().cmp(&b.dn.len()).then_with(|| a.dn.cmp(&b.dn)));
         Ok(out)
     }
-    /// Fill the computed `memberOf`: every group whose `member` or `uniqueMember` is `norm`,
-    /// now or (with `at`) as the groups were right after event `at`.
+    /// Fill the computed `memberOf`: every group whose `member` or `uniqueMember` is `norm`
+    /// (and, with nested groups on, every group that contains one of those), now or (with `at`)
+    /// as the groups were right after event `at`.
     fn add_member_of(&self, e: &mut Entry, norm: &str, at: Option<u64>) {
+        let groups = self.groups_at(&e.dn.clone(), norm, at, self.nested_groups);
+        e.set("memberOf", groups);
+    }
+
+    /// The groups of the entry at `norm` (stored as `shown`), as stored DNs. With `transitive`,
+    /// also the groups of those groups, breadth first; cycles are harmless, depth is capped.
+    fn groups_at(&self, shown: &str, norm: &str, at: Option<u64>, transitive: bool) -> Vec<String> {
+        const MAX_DEPTH: usize = 16;
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: Vec<String> = vec![norm.to_string()];
+        let mut level: Vec<(String, String)> = vec![(shown.to_string(), norm.to_string())];
+        for _ in 0..MAX_DEPTH {
+            let mut next = Vec::new();
+            for (shown, norm) in &level {
+                for g in self.direct_groups(shown, norm, at) {
+                    let Ok(gn) = dn::normalize(&g) else { continue };
+                    if !seen.contains(&gn) {
+                        seen.push(gn.clone());
+                        out.push(g.clone());
+                        next.push((g, gn));
+                    }
+                }
+            }
+            if !transitive || next.is_empty() {
+                break;
+            }
+            level = next;
+        }
+        out
+    }
+
+    /// Groups whose `member` or `uniqueMember` names `norm` directly.
+    fn direct_groups(&self, shown: &str, norm: &str, at: Option<u64>) -> Vec<String> {
         let mut groups: Vec<String> = Vec::new();
         for attr in ["member", "uniqueMember"] {
-            for value in [e.dn.clone(), norm.to_string()] {
+            for value in [shown.to_string(), norm.to_string()] {
                 let f = Filter::Equal(attr.into(), value);
                 let found = match at {
                     Some(seq) => self.store.candidates_at(seq, "", Scope::Sub, &f),
@@ -1020,7 +1146,33 @@ impl Directory {
                 }
             }
         }
-        e.set("memberOf", groups);
+        groups
+    }
+
+    /// The groups an entry belongs to, as stored DNs: directly, or (with `transitive`) also
+    /// through groups that are members of other groups.
+    pub fn groups_of(&self, target: &str, transitive: bool) -> Result<Vec<String>, DirError> {
+        let norm = dn::normalize(target)?;
+        let shown = self.store.get(&norm)?.ok_or(DirError::NoSuchObject)?.dn;
+        Ok(self.groups_at(&shown, &norm, None, transitive))
+    }
+
+    /// How many entries directly below `norm` the requester may read.
+    fn visible_children(&self, who: &Principal, norm: &str, at: Option<u64>) -> usize {
+        let any = Filter::Present("objectClass".into());
+        let kids = match at {
+            Some(seq) => self.store.candidates_at(seq, norm, Scope::One, &any),
+            None => self.store.candidates(norm, Scope::One, &any),
+        };
+        kids.unwrap_or_default()
+            .into_iter()
+            .filter(|k| {
+                dn::normalize(&k.dn).is_ok_and(|kd| {
+                    dn::in_scope(&kd, norm, Scope::One)
+                        && self.readable(who, &kd, k.clone()).is_some()
+                })
+            })
+            .count()
     }
 
     pub fn compare(

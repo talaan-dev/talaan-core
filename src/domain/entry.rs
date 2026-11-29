@@ -12,6 +12,17 @@ pub const OPERATIONAL: &[&str] = &[
     "modifiersname",
     // Computed on read from groups' `member` values (like OpenLDAP's memberof overlay).
     "memberof",
+    // Computed on read when asked for (RFC 4512, 5020, X.501).
+    "entrydn",
+    "hassubordinates",
+    "numsubordinates",
+    "structuralobjectclass",
+    "subschemasubentry",
+    // Only on the subschema entry (RFC 4512 §4.2).
+    "attributetypes",
+    "objectclasses",
+    "ldapsyntaxes",
+    "matchingrules",
 ];
 
 /// Attributes whose values are binary (RFC 4517, 4523, 2798). Stored base64-encoded and
