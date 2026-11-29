@@ -1093,3 +1093,36 @@ fn migrated_password_hashes_log_in_and_are_upgraded() {
         "the planted hash does not work"
     );
 }
+
+/// Without `legacy-hashes`, a good migrated hash is still kept byte for byte (it cannot log in
+/// with this build, but a full build can later); only weak schemes become a marker.
+#[cfg(not(feature = "legacy-hashes"))]
+#[test]
+fn a_build_without_legacy_hashes_keeps_good_hashes() {
+    let (store, d) = dir_with(|d| d);
+    d.bootstrap(&["dc=x".into()]).unwrap();
+    let ssha = "{SSHA}t1tCpPeFPvlK78E0HDsx0TF3pTQBAgMEBQYHCA==";
+    let mut juan = person("juan");
+    juan.set(
+        "userPassword",
+        vec![ssha.into(), "{MD5}X03MO1qnZdYdgyfeuILPmQ==".into()],
+    );
+    d.add(&admin(), juan).unwrap();
+    let pw = store
+        .get("uid=juan,ou=people,dc=x")
+        .unwrap()
+        .unwrap()
+        .get("userPassword")
+        .unwrap()
+        .to_vec();
+    assert_eq!(pw, vec![ssha.to_string(), "{UNSUPPORTED}MD5".to_string()]);
+    assert_eq!(
+        d.bind(
+            &Client::default(),
+            "uid=juan,ou=people,dc=x",
+            "Juan-pass-123"
+        ),
+        Err(DirError::InvalidCredentials),
+        "this build cannot verify it"
+    );
+}

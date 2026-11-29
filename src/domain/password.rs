@@ -59,6 +59,9 @@ pub struct Scheme {
     pub name: &'static str,
     /// This build can verify it (Talaan's own always; the others with `legacy-hashes`).
     pub supported: bool,
+    /// Some Talaan build can verify it (a build with `legacy-hashes`). False for weak schemes
+    /// and work factors past the caps: those are never kept.
+    pub verifiable: bool,
     /// Replaced by Argon2id at the next successful login.
     pub legacy: bool,
 }
@@ -73,10 +76,11 @@ pub fn scheme(v: &str) -> Option<Scheme> {
     let ok = legacy::cost_ok(&tag, rest);
     #[cfg(not(feature = "legacy-hashes"))]
     let ok = true;
-    let known = |name, supported: bool| {
+    let known = |name, verifiable: bool| {
         Some(Scheme {
             name,
-            supported: supported && ok,
+            supported: verifiable && ok && LEGACY,
+            verifiable: verifiable && ok,
             legacy: true,
         })
     };
@@ -84,24 +88,25 @@ pub fn scheme(v: &str) -> Option<Scheme> {
         "ARGON2" if v.starts_with(PREFIX) => Some(Scheme {
             name: "ARGON2",
             supported: true,
+            verifiable: true,
             legacy: false,
         }),
-        "SSHA" => known("SSHA", LEGACY),
-        "SSHA256" => known("SSHA256", LEGACY),
-        "SSHA384" => known("SSHA384", LEGACY),
-        "SSHA512" => known("SSHA512", LEGACY),
-        "SHA" => known("SHA", LEGACY),
-        "SHA256" => known("SHA256", LEGACY),
-        "SHA384" => known("SHA384", LEGACY),
-        "SHA512" => known("SHA512", LEGACY),
-        "PBKDF2-SHA1" | "PBKDF2" => known("PBKDF2-SHA1", LEGACY),
-        "PBKDF2-SHA256" => known("PBKDF2-SHA256", LEGACY),
-        "PBKDF2-SHA512" => known("PBKDF2-SHA512", LEGACY),
-        "PBKDF2_SHA256" => known("PBKDF2_SHA256", LEGACY),
+        "SSHA" => known("SSHA", true),
+        "SSHA256" => known("SSHA256", true),
+        "SSHA384" => known("SSHA384", true),
+        "SSHA512" => known("SSHA512", true),
+        "SHA" => known("SHA", true),
+        "SHA256" => known("SHA256", true),
+        "SHA384" => known("SHA384", true),
+        "SHA512" => known("SHA512", true),
+        "PBKDF2-SHA1" | "PBKDF2" => known("PBKDF2-SHA1", true),
+        "PBKDF2-SHA256" => known("PBKDF2-SHA256", true),
+        "PBKDF2-SHA512" => known("PBKDF2-SHA512", true),
+        "PBKDF2_SHA256" => known("PBKDF2_SHA256", true),
         "CRYPT" => match rest.get(..3) {
-            Some("$6$") => known("CRYPT-SHA512", LEGACY),
-            Some("$5$") => known("CRYPT-SHA256", LEGACY),
-            Some("$2a" | "$2b" | "$2y") => known("CRYPT-BCRYPT", LEGACY),
+            Some("$6$") => known("CRYPT-SHA512", true),
+            Some("$5$") => known("CRYPT-SHA256", true),
+            Some("$2a" | "$2b" | "$2y") => known("CRYPT-BCRYPT", true),
             // DES and MD5 crypt are too weak to keep: these users get a new password.
             _ => known("CRYPT-OTHER", false),
         },

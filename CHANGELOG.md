@@ -20,6 +20,7 @@ All notable changes to this project are documented here. The format follows
   cap never verifies, so one stored value cannot stall logins.
 - A recognised hash this build cannot verify (`{MD5}`, `{CLEARTEXT}`, `{CRYPT}` with DES or MD5, ...) is
   replaced by the marker `{UNSUPPORTED}<scheme>`: no clear text or weak hash is kept, and it never verifies.
+  A good hash that only this build cannot verify (no `legacy-hashes`) is kept byte for byte.
   Before, it was hashed as if it were the password.
 - The upgrade to Argon2id at login hashes outside the write lock and swaps only the exact old value.
 

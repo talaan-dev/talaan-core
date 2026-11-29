@@ -217,7 +217,9 @@ fn hash_passwords(values: Vec<String>, admin: bool) -> Vec<String> {
     values
         .into_iter()
         .map(|v| match password::scheme(&v) {
-            Some(s) if admin && s.supported => v,
+            // Good, maybe not verifiable by this build: kept byte for byte, so a build with
+            // `legacy-hashes` can still log the user in later.
+            Some(s) if admin && s.verifiable => v,
             Some(s) if admin => format!("{{UNSUPPORTED}}{}", s.name),
             _ if admin && password::is_hashed(&v) => v,
             _ => password::hash(&v),
