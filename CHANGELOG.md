@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - unreleased
+
+### Added
+- Feature `legacy-hashes`: verify password hashes migrated from other directories ({SSHA}, {SSHA256/384/512},
+  {SHA*}, {CRYPT} with sha512crypt, sha256crypt or bcrypt, {PBKDF2-SHA1/256/512} in the OpenLDAP and passlib
+  form, and 389-DS's {PBKDF2_SHA256}). They are stored as given, and the first successful login replaces them
+  with Argon2id (recorded in history as `cn=talaan`). `password::scheme()` tells migration tools which hashes a
+  build can verify.
+
+### Security
+- Only the admin (imports, restores, SCIM provisioning) may store a value that is already a hash. Anyone else's
+  new `userPassword` is hashed as the text it is, so nobody can plant a weak or hostile hash.
+- Stored work factors are capped (PBKDF2 2,000,000 rounds, sha-crypt 5,000,000, bcrypt cost 16): a hash past a
+  cap never verifies, so one stored value cannot stall logins.
+- A recognised hash this build cannot verify (`{MD5}`, `{CLEARTEXT}`, `{CRYPT}` with DES or MD5, ...) is
+  replaced by the marker `{UNSUPPORTED}<scheme>`: no clear text or weak hash is kept, and it never verifies.
+  A good hash that only this build cannot verify (no `legacy-hashes`) is kept byte for byte.
+  Before, it was hashed as if it were the password.
+- The upgrade to Argon2id at login hashes outside the write lock and swaps only the exact old value.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

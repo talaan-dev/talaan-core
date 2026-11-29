@@ -1299,3 +1299,133 @@ fn nested_access_follows_stored_member_forms_and_later_changes() {
     .unwrap();
     assert_eq!(d.add(&ann, p("two")), Err(DirError::InsufficientAccess));
 }
+
+/// A user migrated with a hash from OpenLDAP keeps their password, and the first login replaces
+/// the old hash with Argon2id; history shows that Talaan did it.
+#[cfg(feature = "legacy-hashes")]
+#[test]
+fn migrated_password_hashes_log_in_and_are_upgraded() {
+    let (store, d) = dir_with(|d| d);
+    d.bootstrap(&["dc=x".into()]).unwrap();
+    // {SSHA} of "Juan-pass-123" made by Python's hashlib, as OpenLDAP stores it.
+    let ssha = "{SSHA}t1tCpPeFPvlK78E0HDsx0TF3pTQBAgMEBQYHCA==";
+    let mut juan = person("juan");
+    juan.set("userPassword", vec![ssha.to_string()]);
+    d.add(&admin(), juan).unwrap();
+    let stored = |s: &MemStore| {
+        s.get("uid=juan,ou=people,dc=x")
+            .unwrap()
+            .unwrap()
+            .get("userPassword")
+            .unwrap()
+            .to_vec()
+    };
+    assert_eq!(stored(&store), vec![ssha.to_string()], "imported as given");
+    let c = Client::default();
+    assert_eq!(
+        d.bind(&c, "uid=juan,ou=people,dc=x", "wrong"),
+        Err(DirError::InvalidCredentials)
+    );
+    assert_eq!(
+        stored(&store),
+        vec![ssha.to_string()],
+        "a failed login changes nothing"
+    );
+    assert!(
+        d.bind(&c, "uid=juan,ou=people,dc=x", "Juan-pass-123")
+            .is_ok()
+    );
+    let now = stored(&store);
+    assert!(now[0].starts_with("{ARGON2}"), "upgraded: {now:?}");
+    let last = d
+        .history(&admin(), "uid=juan,ou=people,dc=x")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(last.actor, "cn=talaan");
+    assert!(
+        d.bind(&c, "uid=juan,ou=people,dc=x", "Juan-pass-123")
+            .is_ok(),
+        "still works"
+    );
+
+    // A hash this build cannot verify becomes an unusable marker: no clear text is kept, and
+    // the old value never works as a password.
+    let mut ann = person("ann");
+    ann.set("userPassword", vec!["{CLEARTEXT}ann-secret".into()]);
+    d.add(&admin(), ann).unwrap();
+    let ann_pw = store
+        .get("uid=ann,ou=people,dc=x")
+        .unwrap()
+        .unwrap()
+        .get("userPassword")
+        .unwrap()
+        .to_vec();
+    assert_eq!(ann_pw, vec!["{UNSUPPORTED}CLEARTEXT".to_string()]);
+    for pw in [
+        "ann-secret",
+        "{CLEARTEXT}ann-secret",
+        "{UNSUPPORTED}CLEARTEXT",
+    ] {
+        assert_eq!(
+            d.bind(&c, "uid=ann,ou=people,dc=x", pw),
+            Err(DirError::InvalidCredentials)
+        );
+    }
+
+    // Only the admin may store a hash. A user who sets their own password to something that
+    // looks like a hash gets exactly that text as the password (Argon2id), not the hash.
+    let juan_p = Principal::User("uid=juan,ou=people,dc=x".into());
+    d.modify(
+        &juan_p,
+        "uid=juan,ou=people,dc=x",
+        &[Modification::Replace(
+            "userPassword".into(),
+            vec![ssha.into()],
+        )],
+    )
+    .unwrap();
+    assert!(stored(&store)[0].starts_with("{ARGON2}"));
+    assert!(
+        d.bind(&c, "uid=juan,ou=people,dc=x", ssha).is_ok(),
+        "the literal text is the password"
+    );
+    assert_eq!(
+        d.bind(&c, "uid=juan,ou=people,dc=x", "Juan-pass-123"),
+        Err(DirError::InvalidCredentials),
+        "the planted hash does not work"
+    );
+}
+
+/// Without `legacy-hashes`, a good migrated hash is still kept byte for byte (it cannot log in
+/// with this build, but a full build can later); only weak schemes become a marker.
+#[cfg(not(feature = "legacy-hashes"))]
+#[test]
+fn a_build_without_legacy_hashes_keeps_good_hashes() {
+    let (store, d) = dir_with(|d| d);
+    d.bootstrap(&["dc=x".into()]).unwrap();
+    let ssha = "{SSHA}t1tCpPeFPvlK78E0HDsx0TF3pTQBAgMEBQYHCA==";
+    let mut juan = person("juan");
+    juan.set(
+        "userPassword",
+        vec![ssha.into(), "{MD5}X03MO1qnZdYdgyfeuILPmQ==".into()],
+    );
+    d.add(&admin(), juan).unwrap();
+    let pw = store
+        .get("uid=juan,ou=people,dc=x")
+        .unwrap()
+        .unwrap()
+        .get("userPassword")
+        .unwrap()
+        .to_vec();
+    assert_eq!(pw, vec![ssha.to_string(), "{UNSUPPORTED}MD5".to_string()]);
+    assert_eq!(
+        d.bind(
+            &Client::default(),
+            "uid=juan,ou=people,dc=x",
+            "Juan-pass-123"
+        ),
+        Err(DirError::InvalidCredentials),
+        "this build cannot verify it"
+    );
+}
