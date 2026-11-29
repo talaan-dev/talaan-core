@@ -996,3 +996,66 @@ fn failed_logins_on_a_cluster_follower_lock_the_account_through_the_leader() {
         Err(DirError::Throttled { .. })
     ));
 }
+
+/// A user migrated with a hash from OpenLDAP keeps their password, and the first login replaces
+/// the old hash with Argon2id; history shows that Talaan did it.
+#[cfg(feature = "legacy-hashes")]
+#[test]
+fn migrated_password_hashes_log_in_and_are_upgraded() {
+    let (store, d) = dir_with(|d| d);
+    d.bootstrap(&["dc=x".into()]).unwrap();
+    // {SSHA} of "Juan-pass-123" made by Python's hashlib, as OpenLDAP stores it.
+    let ssha = "{SSHA}t1tCpPeFPvlK78E0HDsx0TF3pTQBAgMEBQYHCA==";
+    let mut juan = person("juan");
+    juan.set("userPassword", vec![ssha.to_string()]);
+    d.add(&admin(), juan).unwrap();
+    let stored = |s: &MemStore| {
+        s.get("uid=juan,ou=people,dc=x")
+            .unwrap()
+            .unwrap()
+            .get("userPassword")
+            .unwrap()
+            .to_vec()
+    };
+    assert_eq!(stored(&store), vec![ssha.to_string()], "imported as given");
+    let c = Client::default();
+    assert_eq!(
+        d.bind(&c, "uid=juan,ou=people,dc=x", "wrong"),
+        Err(DirError::InvalidCredentials)
+    );
+    assert_eq!(
+        stored(&store),
+        vec![ssha.to_string()],
+        "a failed login changes nothing"
+    );
+    assert!(
+        d.bind(&c, "uid=juan,ou=people,dc=x", "Juan-pass-123")
+            .is_ok()
+    );
+    let now = stored(&store);
+    assert!(now[0].starts_with("{ARGON2}"), "upgraded: {now:?}");
+    let last = d
+        .history(&admin(), "uid=juan,ou=people,dc=x")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(last.actor, "cn=talaan");
+    assert!(
+        d.bind(&c, "uid=juan,ou=people,dc=x", "Juan-pass-123")
+            .is_ok(),
+        "still works"
+    );
+
+    // A hash this build cannot verify is kept as is and never works as a password.
+    let mut ann = person("ann");
+    ann.set("userPassword", vec!["{MD5}X03MO1qnZdYdgyfeuILPmQ==".into()]);
+    d.add(&admin(), ann).unwrap();
+    assert_eq!(
+        d.bind(
+            &c,
+            "uid=ann,ou=people,dc=x",
+            "{MD5}X03MO1qnZdYdgyfeuILPmQ=="
+        ),
+        Err(DirError::InvalidCredentials)
+    );
+}

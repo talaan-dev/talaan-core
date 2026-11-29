@@ -44,8 +44,69 @@ fn gate() -> &'static Gate {
     GATE.get_or_init(|| Gate::new(std::thread::available_parallelism().map_or(2, |n| n.get())))
 }
 
+/// A value that is already a hash and is stored as given (Talaan's own, or, with the
+/// `legacy-hashes` feature, one migrated from another directory).
+///
+/// A recognised scheme this build cannot verify (e.g. `{MD5}`) is stored as given too, so it
+/// never verifies: hashing it as plain text would let anyone who knows the old hash log in.
 pub fn is_hashed(v: &str) -> bool {
-    v.starts_with(PREFIX)
+    v.starts_with(PREFIX) || scheme(v).is_some()
+}
+
+/// The scheme of a stored password value, e.g. `{SSHA}`, as found in other directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scheme {
+    pub name: &'static str,
+    /// This build can verify it (Talaan's own always; the others with `legacy-hashes`).
+    pub supported: bool,
+    /// Replaced by Argon2id at the next successful login.
+    pub legacy: bool,
+}
+
+/// Recognise the scheme of a stored value; `None` for plain text or an unknown `{...}`.
+pub fn scheme(v: &str) -> Option<Scheme> {
+    const LEGACY: bool = cfg!(feature = "legacy-hashes");
+    let tag = v.strip_prefix('{')?.split_once('}')?.0.to_ascii_uppercase();
+    let rest = &v[tag.len() + 2..];
+    let known = |name, supported| {
+        Some(Scheme {
+            name,
+            supported,
+            legacy: true,
+        })
+    };
+    match tag.as_str() {
+        "ARGON2" if v.starts_with(PREFIX) => Some(Scheme {
+            name: "ARGON2",
+            supported: true,
+            legacy: false,
+        }),
+        "SSHA" => known("SSHA", LEGACY),
+        "SSHA256" => known("SSHA256", LEGACY),
+        "SSHA384" => known("SSHA384", LEGACY),
+        "SSHA512" => known("SSHA512", LEGACY),
+        "SHA" => known("SHA", LEGACY),
+        "SHA256" => known("SHA256", LEGACY),
+        "SHA384" => known("SHA384", LEGACY),
+        "SHA512" => known("SHA512", LEGACY),
+        "PBKDF2-SHA1" | "PBKDF2" => known("PBKDF2-SHA1", LEGACY),
+        "PBKDF2-SHA256" => known("PBKDF2-SHA256", LEGACY),
+        "PBKDF2-SHA512" => known("PBKDF2-SHA512", LEGACY),
+        "PBKDF2_SHA256" => known("PBKDF2_SHA256", LEGACY),
+        "CRYPT" => match rest.get(..3) {
+            Some("$6$") => known("CRYPT-SHA512", LEGACY),
+            Some("$5$") => known("CRYPT-SHA256", LEGACY),
+            Some("$2a" | "$2b" | "$2y") => known("CRYPT-BCRYPT", LEGACY),
+            // DES and MD5 crypt are too weak to keep: these users get a new password.
+            _ => known("CRYPT-OTHER", false),
+        },
+        // Weak or not hashes at all: stored but never verified, users get a new password.
+        "MD5" | "SMD5" | "CLEARTEXT" | "SASL" | "K5KEY" | "NS-MTA-MD5" | "UNIX" | "LANMAN" => {
+            known("UNSUPPORTED", false)
+        }
+        // Not a scheme we know: a plain-text password that happens to start with `{`.
+        _ => None,
+    }
 }
 
 pub fn hash(plain: &str) -> String {
@@ -60,6 +121,9 @@ pub fn hash(plain: &str) -> String {
 /// Constant-time check against a stored value. Unknown schemes never verify.
 pub fn verify(plain: &str, stored: &str) -> bool {
     let Some(phc) = stored.strip_prefix(PREFIX) else {
+        #[cfg(feature = "legacy-hashes")]
+        return gate().run(|| legacy::verify(plain.as_bytes(), stored));
+        #[cfg(not(feature = "legacy-hashes"))]
         return false;
     };
     PasswordHash::new(phc)
@@ -71,6 +135,114 @@ pub fn verify(plain: &str, stored: &str) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// Verification of hashes made by other directories (feature `legacy-hashes`).
+#[cfg(feature = "legacy-hashes")]
+mod legacy {
+    use super::ct_eq;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+    use sha1::Sha1;
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+
+    pub fn verify(pw: &[u8], stored: &str) -> bool {
+        let Some((tag, rest)) = stored.strip_prefix('{').and_then(|s| s.split_once('}')) else {
+            return false;
+        };
+        match tag.to_ascii_uppercase().as_str() {
+            "SSHA" => salted::<Sha1>(pw, rest),
+            "SSHA256" => salted::<Sha256>(pw, rest),
+            "SSHA384" => salted::<Sha384>(pw, rest),
+            "SSHA512" => salted::<Sha512>(pw, rest),
+            "SHA" => plain::<Sha1>(pw, rest),
+            "SHA256" => plain::<Sha256>(pw, rest),
+            "SHA384" => plain::<Sha384>(pw, rest),
+            "SHA512" => plain::<Sha512>(pw, rest),
+            "PBKDF2-SHA1" | "PBKDF2" => pbkdf2_mcf::<Sha1>(pw, rest),
+            "PBKDF2-SHA256" => pbkdf2_mcf::<Sha256>(pw, rest),
+            "PBKDF2-SHA512" => pbkdf2_mcf::<Sha512>(pw, rest),
+            "PBKDF2_SHA256" => pbkdf2_389(pw, rest),
+            "CRYPT" => crypt(pw, rest),
+            _ => false,
+        }
+    }
+
+    /// `{SSHA*}base64(digest(pw + salt) + salt)` (OpenLDAP, 389-DS).
+    fn salted<D: Digest>(pw: &[u8], b64: &str) -> bool {
+        let Ok(raw) = STANDARD.decode(b64.trim()) else {
+            return false;
+        };
+        let n = <D as Digest>::output_size();
+        if raw.len() <= n {
+            return false;
+        }
+        let (want, salt) = raw.split_at(n);
+        let got = D::new().chain_update(pw).chain_update(salt).finalize();
+        ct_eq(&got, want)
+    }
+
+    /// `{SHA*}base64(digest(pw))`.
+    fn plain<D: Digest>(pw: &[u8], b64: &str) -> bool {
+        STANDARD
+            .decode(b64.trim())
+            .is_ok_and(|want| ct_eq(&D::digest(pw), &want))
+    }
+
+    /// Adapted base64 (passlib, OpenLDAP's pw-pbkdf2): `.` for `+`, no padding.
+    fn ab64(s: &str) -> Option<Vec<u8>> {
+        STANDARD_NO_PAD
+            .decode(s.replace('.', "+").trim_end_matches('='))
+            .ok()
+    }
+
+    /// `{PBKDF2-<hash>}<rounds>$<ab64 salt>$<ab64 key>` (OpenLDAP pw-pbkdf2, 389-DS 3, passlib).
+    fn pbkdf2_mcf<D>(pw: &[u8], rest: &str) -> bool
+    where
+        D: pbkdf2::hmac::EagerHash,
+    {
+        let mut parts = rest.split('$');
+        let (Some(r), Some(salt), Some(key), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let (Ok(rounds), Some(salt), Some(want)) = (r.parse::<u32>(), ab64(salt), ab64(key)) else {
+            return false;
+        };
+        if rounds == 0 || want.is_empty() {
+            return false;
+        }
+        let mut got = vec![0u8; want.len()];
+        pbkdf2::pbkdf2_hmac::<D>(pw, &salt, rounds, &mut got);
+        ct_eq(&got, &want)
+    }
+
+    /// 389-DS 1.4 / 2.x `{PBKDF2_SHA256}base64(rounds u32 BE | salt[64] | key[256])`.
+    fn pbkdf2_389(pw: &[u8], b64: &str) -> bool {
+        let Ok(raw) = STANDARD.decode(b64.trim()) else {
+            return false;
+        };
+        if raw.len() != 4 + 64 + 256 {
+            return false;
+        }
+        let rounds = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let (salt, want) = raw[4..].split_at(64);
+        let mut got = [0u8; 256];
+        pbkdf2::pbkdf2_hmac::<Sha256>(pw, salt, rounds, &mut got);
+        rounds > 0 && ct_eq(&got, want)
+    }
+
+    /// `{CRYPT}` with sha512crypt, sha256crypt or bcrypt.
+    fn crypt(pw: &[u8], hash: &str) -> bool {
+        use sha_crypt::{PasswordHashRef, PasswordVerifier, ShaCrypt};
+        match hash.get(..3) {
+            Some("$6$") | Some("$5$") => PasswordHashRef::new(hash)
+                .is_ok_and(|h| ShaCrypt::default().verify_password(pw, h).is_ok()),
+            Some("$2a" | "$2b" | "$2y") => bcrypt::verify(pw, hash).unwrap_or(false),
+            _ => false,
+        }
+    }
 }
 
 /// Constant-time equality for secrets such as tokens.
@@ -102,6 +274,70 @@ mod tests {
             .collect();
         threads.into_iter().for_each(|t| t.join().unwrap());
         assert_eq!(PEAK.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn schemes_are_recognised() {
+        assert!(!scheme("{ARGON2}$argon2id$x").unwrap().legacy);
+        assert_eq!(scheme("{ssha}abc").unwrap().name, "SSHA");
+        assert_eq!(scheme("{CRYPT}$6$s$h").unwrap().name, "CRYPT-SHA512");
+        assert!(!scheme("{CRYPT}$1$md5$x").unwrap().supported);
+        assert!(!scheme("{MD5}xyz").unwrap().supported);
+        assert!(scheme("plain-text").is_none());
+        assert!(
+            scheme("{my}password").is_none(),
+            "an unknown tag is just text"
+        );
+        // A known but unsupported hash is kept as is, so it can never be used as a password.
+        assert!(is_hashed("{MD5}X03MO1qnZdYdgyfeuILPmQ=="));
+        assert!(!verify(
+            "{MD5}X03MO1qnZdYdgyfeuILPmQ==",
+            "{MD5}X03MO1qnZdYdgyfeuILPmQ=="
+        ));
+        assert!(!is_hashed("{my}password"));
+    }
+
+    /// Hashes made by Python's hashlib and `openssl passwd`, not by this code.
+    #[cfg(feature = "legacy-hashes")]
+    #[test]
+    fn migrated_hashes_verify() {
+        let pw = "Juan-pass-123";
+        let vectors = [
+            "{SSHA}t1tCpPeFPvlK78E0HDsx0TF3pTQBAgMEBQYHCA==",
+            "{SSHA256}i2Y8SJqfz8APMjk1VFPzsnFCUivCQs9YojtgWM1tmnIBAgMEBQYHCA==",
+            "{SSHA512}I5mPS7GOUQTsbZLvcRp6o2CzQsv3YoHtD7wRJc15JiyNj1YavtUjJjFYdSHDytFcmXxJvpAVzA3kjodVkcgYqgECAwQFBgcI",
+            "{SHA}i80AVVXqyoC3wG889ptYjhSM0ZM=",
+            "{SHA256}ZmYvlK51RyiugXYEnnDWB/pAMz+qfFOBjL8WXRGwUm4=",
+            "{PBKDF2-SHA512}10000$AAECAwQFBgcICQoLDA0ODw$l23WVNIUuekV3N3GKcpQ77RXM5JPeroGv/wWKaoFtTIZxHHv1dOTlRnHrmMeR1Jbi009N3TWndKKsrRWs/EnvA",
+            "{PBKDF2-SHA256}10000$AAECAwQFBgcICQoLDA0ODw$0uvNjMX0xioJeiYiBl15bmTvcGy4fMjjZMz1jfED3TA",
+            "{PBKDF2_SHA256}AAAgAAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9bkZh6lCkUpGcqodk371LfqxvZJUuCACUCP98jxm1rYUYLtXvEYMOzfDutoAx4FLu9OlFhzxnh9TKh2/EP+SPtgr1y01qtwUEe1EunnuGfhVDXLjzv7FGKngaDRl583tHU+XeHE6jdczZL213y6L0tOGfdWQM/yyEb2k6w8vsOlYgXe5Bq2f5YD4BMbeWek381/Xgt+sh3YXuNNH1kVmQeqQgDQND01p67g90mlCzaeQCEBUF8UiMA39gCPUDIJkXFN6AkHIL3Nler0uI+Ggo4tFeOPb+9OCZp+x3kw49IM4oB0QF5hIgTZtkJrwg8DdSfFfkREg0mNaPDZZU2N6e3",
+            "{CRYPT}$6$saltsalt$zETGSxVBUi8k4EjdiLxCpJxF4PKDQq.RY1LIiiOUQMdgVhyXCHIUyflXxPhoy8zV4Zgfgzqpcp.RgY.DuitG9/",
+            "{CRYPT}$5$saltsalt$QL4ZJ11vTQOvReQkR2Avza5xEvMdmyDVAFwQ4dXVla.",
+        ];
+        for v in vectors {
+            assert!(scheme(v).unwrap().supported, "{v}");
+            assert!(verify(pw, v), "right password: {v}");
+            assert!(!verify("wrong", v), "wrong password: {v}");
+        }
+        // OpenBSD's published bcrypt test vector.
+        assert!(verify(
+            "U*U",
+            "{CRYPT}$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"
+        ));
+        assert!(!verify(
+            "U*V",
+            "{CRYPT}$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"
+        ));
+        // Corrupt values never verify and never panic.
+        for v in [
+            "{SSHA}!!!",
+            "{SSHA}AAAA",
+            "{PBKDF2-SHA512}0$AA$AA",
+            "{PBKDF2_SHA256}AAAA",
+            "{CRYPT}$6$",
+        ] {
+            assert!(!verify(pw, v), "{v}");
+        }
     }
 
     #[test]

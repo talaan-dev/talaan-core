@@ -564,6 +564,9 @@ impl Directory {
         match ok {
             Some(p) => {
                 self.account_guard.success(&acct_key);
+                if let Principal::User(dn) = &p {
+                    self.upgrade_legacy_hash(dn, pw);
+                }
                 Ok(p)
             }
             None => {
@@ -643,6 +646,53 @@ impl Directory {
         if had && !has {
             self.account_guard.success(&format!("dn:{dn}"));
         }
+    }
+
+    /// A login that matched a hash migrated from another directory replaces it with Argon2id
+    /// (recorded in history as `cn=talaan`). Best effort: a replica or follower cannot write and
+    /// leaves it for a login on the writer.
+    fn upgrade_legacy_hash(&self, dn: &str, pw: &str) {
+        let legacy = |h: &String| password::scheme(h).is_some_and(|s| s.legacy);
+        let Ok(Some(e)) = self.store.get(dn) else {
+            return;
+        };
+        if !e
+            .get("userPassword")
+            .is_some_and(|vs| vs.iter().any(legacy))
+        {
+            return;
+        }
+        let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(Some(mut e)) = self.store.get(dn) else {
+            return;
+        };
+        let Some(values) = e.get("userPassword").map(<[String]>::to_vec) else {
+            return;
+        };
+        let mut changed = false;
+        let values: Vec<String> = values
+            .into_iter()
+            .map(|h| {
+                if legacy(&h) && password::verify(pw, &h) {
+                    changed = true;
+                    password::hash(pw)
+                } else {
+                    h
+                }
+            })
+            .collect();
+        if !changed {
+            return;
+        }
+        e.set("userPassword", values);
+        let ev = self.pending(
+            &Principal::Admin(SYSTEM_ACTOR.into()),
+            dn.to_string(),
+            EventKind::Modified,
+            Some(e),
+            None,
+        );
+        let _ = self.commit_all(vec![ev]);
     }
 
     fn lock_account(&self, dn: &str, until_ms: u64) -> Result<(), DirError> {

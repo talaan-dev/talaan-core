@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - unreleased
+
+### Added
+- Feature `legacy-hashes`: verify password hashes migrated from other directories ({SSHA}, {SSHA256/384/512},
+  {SHA*}, {CRYPT} with sha512crypt, sha256crypt or bcrypt, {PBKDF2-SHA1/256/512} in the OpenLDAP and passlib
+  form, and 389-DS's {PBKDF2_SHA256}). They are stored as given, and the first successful login replaces them
+  with Argon2id (recorded in history as `cn=talaan`). `password::scheme()` tells migration tools which hashes a
+  build can verify.
+
+### Security
+- A recognised hash that cannot be verified (`{MD5}`, `{CRYPT}` with DES or MD5, `{CLEARTEXT}`, ...) is stored
+  as given and never verifies, instead of being hashed as if it were the password.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
