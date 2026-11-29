@@ -59,6 +59,20 @@ fn order(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 impl Filter {
+    /// True when the filter tests attribute `attr` anywhere.
+    pub fn mentions(&self, attr: &str) -> bool {
+        match self {
+            Filter::And(fs) | Filter::Or(fs) => fs.iter().any(|f| f.mentions(attr)),
+            Filter::Not(f) => f.mentions(attr),
+            Filter::Equal(a, _)
+            | Filter::Present(a)
+            | Filter::GreaterOrEqual(a, _)
+            | Filter::LessOrEqual(a, _) => a.eq_ignore_ascii_case(attr),
+            Filter::Substring { attr: a, .. } => a.eq_ignore_ascii_case(attr),
+            Filter::Undefined => false,
+        }
+    }
+
     pub fn matches(&self, e: &Entry) -> bool {
         match self {
             Filter::And(fs) => fs.iter().all(|f| f.matches(e)),

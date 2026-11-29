@@ -11,6 +11,8 @@ pub enum EventKind {
     Added,
     Modified,
     Deleted,
+    /// Moved from `from` to `dn` (LDAP modrdn); `entry` is the state at the new DN.
+    Renamed,
 }
 
 impl EventKind {
@@ -19,6 +21,7 @@ impl EventKind {
             EventKind::Added => "added",
             EventKind::Modified => "modified",
             EventKind::Deleted => "deleted",
+            EventKind::Renamed => "renamed",
         }
     }
 }
@@ -36,6 +39,9 @@ pub struct DirectoryEvent {
     pub kind: EventKind,
     /// Full state after the change; `None` once deleted.
     pub entry: Option<Entry>,
+    /// For `Renamed`: the normalised DN the entry had before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// A change not yet in the log (the store assigns `seq`).
@@ -46,12 +52,16 @@ pub struct PendingEvent {
     pub dn: String,
     pub kind: EventKind,
     pub entry: Option<Entry>,
+    pub from: Option<String>,
 }
 
 /// Rebuild the directory from events, in order.
 pub fn replay<'a>(events: impl IntoIterator<Item = &'a DirectoryEvent>) -> BTreeMap<String, Entry> {
     let mut state = BTreeMap::new();
     for ev in events {
+        if let Some(old) = &ev.from {
+            state.remove(old);
+        }
         match &ev.entry {
             Some(e) => state.insert(ev.dn.clone(), e.clone()),
             None => state.remove(&ev.dn),
@@ -72,6 +82,7 @@ mod tests {
             dn: dn.into(),
             kind,
             entry: mail.map(|m| Entry::new(dn).with("mail", &[m])),
+            from: None,
         }
     }
 
@@ -85,5 +96,14 @@ mod tests {
         assert_eq!(replay(&log[..2])["a"].first("mail"), Some("2"));
         assert_eq!(replay(&log[..1])["a"].first("mail"), Some("1"));
         assert!(replay(&log).is_empty());
+    }
+
+    #[test]
+    fn replay_follows_renames() {
+        let mut moved = ev(2, "b", EventKind::Renamed, Some("1"));
+        moved.from = Some("a".into());
+        let log = [ev(1, "a", EventKind::Added, Some("1")), moved];
+        let state = replay(&log);
+        assert!(state.contains_key("b") && !state.contains_key("a"));
     }
 }

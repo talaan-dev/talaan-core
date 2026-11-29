@@ -7,7 +7,7 @@ use thiserror::Error;
 pub struct DnError(pub String);
 
 /// Split on commas that are not escaped with a backslash.
-fn split_rdns(dn: &str) -> Vec<&str> {
+pub fn split_rdns(dn: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut start, mut escaped) = (0, false);
     for (i, c) in dn.char_indices() {
@@ -80,6 +80,57 @@ pub fn escape_value(v: &str) -> String {
     out
 }
 
+/// How far a search reaches below its base (RFC 4511 §4.5.1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Base,
+    One,
+    Sub,
+    Children,
+}
+
+/// True when `dn` (normalised) is within `scope` of `base` (normalised).
+pub fn in_scope(dn: &str, base: &str, scope: Scope) -> bool {
+    match scope {
+        Scope::Base => dn == base,
+        Scope::One => parent(dn).unwrap_or("") == base,
+        Scope::Sub => is_within(dn, base),
+        Scope::Children => dn != base && is_within(dn, base),
+    }
+}
+
+/// A key that sorts every entry right after its ancestors: the RDNs root-first
+/// (`dc=org,dc=example,ou=people`). A subtree is then one contiguous key range.
+pub fn tree_key(norm: &str) -> String {
+    if norm.is_empty() {
+        return String::new();
+    }
+    let mut parts = split_rdns(norm);
+    parts.reverse();
+    parts.join(",")
+}
+
+/// Swap the `old_base` ending of `dn` for `new_base`, keeping the leading RDNs as written.
+/// Both bases are compared normalised; `dn` must be within `old_base`.
+pub fn rebase(dn: &str, old_base: &str, new_base: &str) -> Option<String> {
+    let rdns = split_rdns(dn.trim());
+    let depth = split_rdns(old_base.trim()).len();
+    if rdns.len() < depth {
+        return None;
+    }
+    let keep = rdns.len() - depth;
+    let tail = rdns[keep..].join(",");
+    if normalize(&tail).ok()? != normalize(old_base).ok()? {
+        return None;
+    }
+    let head: Vec<&str> = rdns[..keep].iter().map(|r| r.trim()).collect();
+    Some(if head.is_empty() {
+        new_base.to_string()
+    } else {
+        format!("{},{}", head.join(","), new_base)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +161,24 @@ mod tests {
         assert!(is_within("dc=x", "dc=x"));
         assert!(!is_within("dc=xx", "dc=x"));
         assert_eq!(escape_value("a,b"), r"a\,b");
+    }
+
+    #[test]
+    fn scopes_tree_keys_and_rebase() {
+        assert!(in_scope("uid=a,ou=p,dc=x", "dc=x", Scope::Sub));
+        assert!(!in_scope("uid=a,ou=p,dc=x", "dc=x", Scope::One));
+        assert!(in_scope("ou=p,dc=x", "dc=x", Scope::One));
+        assert!(!in_scope("dc=x", "dc=x", Scope::Children));
+        assert_eq!(tree_key("uid=a,ou=p,dc=x"), "dc=x,ou=p,uid=a");
+        assert!(tree_key("uid=a,ou=p,dc=x").starts_with(&format!("{},", tree_key("ou=p,dc=x"))));
+        assert_eq!(
+            rebase("uid=Juan,ou=People,dc=x", "ou=people,dc=x", "ou=Staff,dc=x").unwrap(),
+            "uid=Juan,ou=Staff,dc=x"
+        );
+        assert_eq!(
+            rebase("ou=People,dc=x", "ou=people,dc=x", "ou=Staff,dc=x").unwrap(),
+            "ou=Staff,dc=x"
+        );
+        assert!(rebase("uid=a,dc=y", "ou=people,dc=x", "dc=z").is_none());
     }
 }

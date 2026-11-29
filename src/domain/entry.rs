@@ -10,6 +10,8 @@ pub const OPERATIONAL: &[&str] = &[
     "modifytimestamp",
     "creatorsname",
     "modifiersname",
+    // Computed on read from groups' `member` values (like OpenLDAP's memberof overlay).
+    "memberof",
 ];
 
 /// Never returned, never logged.

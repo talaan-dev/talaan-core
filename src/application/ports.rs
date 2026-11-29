@@ -1,8 +1,10 @@
 //! What the application needs from the outside world.
 
 use crate::domain::{
+    dn::Scope,
     entry::Entry,
     event::{DirectoryEvent, PendingEvent},
+    filter::Filter,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -11,20 +13,57 @@ pub struct StoreError(pub String);
 
 pub trait EntryStore: Send + Sync {
     fn get(&self, dn: &str) -> Result<Option<Entry>, StoreError>;
-    /// All current entries. shortcut: a full scan, fine to ~100k entries; add indexes after.
+    /// All current entries.
     fn all(&self) -> Result<Vec<Entry>, StoreError>;
+    /// Entries that *may* match a search, using indexes where possible. May return more than
+    /// match (the caller re-checks scope and filter), never fewer.
+    fn candidates(
+        &self,
+        _base: &str,
+        _scope: Scope,
+        _filter: &Filter,
+    ) -> Result<Vec<Entry>, StoreError> {
+        self.all()
+    }
     fn has_children(&self, dn: &str) -> Result<bool, StoreError>;
-    /// Append to the log and update the projection in one transaction.
-    fn commit(&self, ev: PendingEvent) -> Result<DirectoryEvent, StoreError>;
+    /// Append events to the log and update the projection, all in one transaction.
+    fn commit_batch(&self, evs: Vec<PendingEvent>) -> Result<Vec<DirectoryEvent>, StoreError>;
+    fn commit(&self, ev: PendingEvent) -> Result<DirectoryEvent, StoreError> {
+        self.commit_batch(vec![ev])?
+            .pop()
+            .ok_or_else(|| StoreError("empty commit".into()))
+    }
+    /// Append an event made elsewhere (a backup, a primary), keeping its sequence number.
+    /// The sequence must continue the log without gaps.
+    fn import(&self, ev: &DirectoryEvent) -> Result<(), StoreError>;
     /// Sequence number of the last event, 0 when empty.
     fn head(&self) -> Result<u64, StoreError>;
     /// Events with `seq > after`, oldest first, at most `limit`.
     fn events_after(&self, after: u64, limit: usize) -> Result<Vec<DirectoryEvent>, StoreError>;
     /// Highest `seq` committed at or before `at_ms`, 0 if none.
     fn seq_at_time(&self, at_ms: u64) -> Result<u64, StoreError>;
+    /// Like `candidates`, against the directory as it was right after event `seq`: may return
+    /// more than match, never fewer. Stores with a historical index answer without rebuilding
+    /// the whole past directory.
+    fn candidates_at(
+        &self,
+        seq: u64,
+        base: &str,
+        scope: Scope,
+        _filter: &Filter,
+    ) -> Result<Vec<Entry>, StoreError> {
+        let all = self.entries_at(seq)?;
+        Ok(match scope {
+            Scope::Base => all
+                .into_iter()
+                .filter(|e| crate::domain::dn::normalize(&e.dn).is_ok_and(|d| d == base))
+                .collect(),
+            _ => all,
+        })
+    }
     /// The directory as it was right after event `seq`.
     fn entries_at(&self, seq: u64) -> Result<Vec<Entry>, StoreError>;
-    /// Every event that touched `dn`, oldest first.
+    /// Every event that touched `dn` (including renames to or from it), oldest first.
     fn history(&self, dn: &str) -> Result<Vec<DirectoryEvent>, StoreError>;
     fn count(&self) -> Result<u64, StoreError>;
 }
@@ -34,12 +73,18 @@ pub trait EventSink: Send + Sync {
     fn publish(&self, ev: &DirectoryEvent);
 }
 
-/// Protocol adapters report what they did here (metrics). Every method has a no-op default.
+/// Adapters and the core report what they did here (metrics). Every method has a no-op default.
 pub trait Observer: Send + Sync {
     fn ldap_operation(&self, _op: &str, _result: &str, _seconds: f64) {}
     fn ldap_connection(&self, _delta: i64) {}
     /// `outcome`: delivered, failed or dropped.
     fn webhook(&self, _outcome: &str) {}
+    /// A request refused to protect the server: `reason` is rate, account_locked, ip_locked
+    /// or connections.
+    fn throttled(&self, _protocol: &str, _reason: &str) {}
+    /// A replica applied the primary's log up to `applied_seq`; `lag` is how many events it
+    /// is behind, when known. `ok` false: the last attempt to reach the primary failed.
+    fn replication(&self, _applied_seq: u64, _lag: Option<u64>, _ok: bool) {}
 }
 
 /// An observer that records nothing, for builds without metrics.
