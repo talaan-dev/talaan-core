@@ -7,7 +7,7 @@ change history. This crate holds the domain model (DNs, entries, RFC 4515 filter
 
 ```toml
 [dependencies]
-talaan-core = { git = "https://github.com/talaan-dev/talaan-core", tag = "v0.2.0" }
+talaan-core = "0.3.0"
 ```
 
 License: Apache-2.0
