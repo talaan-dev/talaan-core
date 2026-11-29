@@ -383,6 +383,10 @@ name = "talaan-gateway"
 version = "0.3.0"
 
 [[patch.unused]]
+name = "talaan-raft"
+version = "0.3.0"
+
+[[patch.unused]]
 name = "talaan"
 version = "0.3.0"
 
