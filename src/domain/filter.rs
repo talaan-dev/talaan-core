@@ -1,0 +1,303 @@
+//! Search filters (RFC 4511 §4.5.1), independent of any wire format.
+
+use super::entry::Entry;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Filter {
+    And(Vec<Filter>),
+    Or(Vec<Filter>),
+    Not(Box<Filter>),
+    Equal(String, String),
+    Present(String),
+    Substring {
+        attr: String,
+        initial: Option<String>,
+        any: Vec<String>,
+        last: Option<String>,
+    },
+    GreaterOrEqual(String, String),
+    LessOrEqual(String, String),
+    /// A filter the server cannot evaluate; it matches nothing (RFC 4511 "Undefined").
+    Undefined,
+}
+
+fn values<'a>(e: &'a Entry, attr: &str) -> &'a [String] {
+    e.get(attr).unwrap_or(&[])
+}
+
+fn substring_match(
+    v: &str,
+    initial: &Option<String>,
+    any: &[String],
+    last: &Option<String>,
+) -> bool {
+    let v = v.to_lowercase();
+    let mut rest = v.as_str();
+    if let Some(i) = initial {
+        match rest.strip_prefix(i.to_lowercase().as_str()) {
+            Some(r) => rest = r,
+            None => return false,
+        }
+    }
+    for a in any {
+        let a = a.to_lowercase();
+        match rest.find(&a) {
+            Some(p) => rest = &rest[p + a.len()..],
+            None => return false,
+        }
+    }
+    last.as_ref()
+        .is_none_or(|l| rest.ends_with(&l.to_lowercase()))
+}
+
+/// Compare as integers when both sides parse, else case-insensitively as text.
+fn order(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<i64>(), b.parse::<i64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        _ => a.to_lowercase().cmp(&b.to_lowercase()),
+    }
+}
+
+impl Filter {
+    pub fn matches(&self, e: &Entry) -> bool {
+        match self {
+            Filter::And(fs) => fs.iter().all(|f| f.matches(e)),
+            Filter::Or(fs) => fs.iter().any(|f| f.matches(e)),
+            Filter::Not(f) => !f.matches(e),
+            // Every entry has an objectClass; clients use (objectClass=*) to mean "all".
+            Filter::Present(a) => a.eq_ignore_ascii_case("objectclass") || e.get(a).is_some(),
+            Filter::Equal(a, v) => e.has_value(a, v),
+            Filter::Substring {
+                attr,
+                initial,
+                any,
+                last,
+            } => values(e, attr)
+                .iter()
+                .any(|v| substring_match(v, initial, any, last)),
+            Filter::GreaterOrEqual(a, v) => values(e, a).iter().any(|x| order(x, v).is_ge()),
+            Filter::LessOrEqual(a, v) => values(e, a).iter().any(|x| order(x, v).is_le()),
+            Filter::Undefined => false,
+        }
+    }
+}
+
+/// Parse an RFC 4515 filter string such as `(&(objectClass=person)(cn=jo*))`.
+pub fn parse(s: &str) -> Result<Filter, String> {
+    let mut p = Parser {
+        b: s.trim().as_bytes(),
+        i: 0,
+    };
+    let f = p.filter()?;
+    if p.i != p.b.len() {
+        return Err("trailing characters after filter".into());
+    }
+    Ok(f)
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl Parser<'_> {
+    fn eat(&mut self, c: u8) -> Result<(), String> {
+        if self.b.get(self.i) == Some(&c) {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(format!("expected '{}' at position {}", c as char, self.i))
+        }
+    }
+
+    fn filter(&mut self) -> Result<Filter, String> {
+        self.eat(b'(')?;
+        let f = match self.b.get(self.i) {
+            Some(b'&') => {
+                self.i += 1;
+                Filter::And(self.list()?)
+            }
+            Some(b'|') => {
+                self.i += 1;
+                Filter::Or(self.list()?)
+            }
+            Some(b'!') => {
+                self.i += 1;
+                Filter::Not(Box::new(self.filter()?))
+            }
+            _ => self.item()?,
+        };
+        self.eat(b')')?;
+        Ok(f)
+    }
+
+    fn list(&mut self) -> Result<Vec<Filter>, String> {
+        let mut v = Vec::new();
+        while self.b.get(self.i) == Some(&b'(') {
+            v.push(self.filter()?);
+        }
+        Ok(v)
+    }
+
+    fn item(&mut self) -> Result<Filter, String> {
+        let start = self.i;
+        while self.i < self.b.len()
+            && !matches!(self.b[self.i], b'=' | b'~' | b'<' | b'>' | b'(' | b')')
+        {
+            self.i += 1;
+        }
+        let attr = std::str::from_utf8(&self.b[start..self.i])
+            .map_err(|e| e.to_string())?
+            .trim()
+            .to_string();
+        if attr.is_empty() {
+            return Err(format!("missing attribute at position {start}"));
+        }
+        let op = match self.b.get(self.i) {
+            Some(b'~' | b'<' | b'>') => {
+                let o = self.b[self.i];
+                self.i += 1;
+                self.eat(b'=')?;
+                o
+            }
+            Some(b'=') => {
+                self.i += 1;
+                b'='
+            }
+            _ => return Err(format!("expected an operator at position {}", self.i)),
+        };
+        // Raw value up to ')', keeping '*' (unescaped) as the substring marker.
+        let vstart = self.i;
+        while self.i < self.b.len() && self.b[self.i] != b')' {
+            self.i += 1;
+        }
+        let raw = &self.b[vstart..self.i];
+        // Extensible match (attr:rule:=value) is not evaluated.
+        if attr.contains(':') {
+            return Ok(Filter::Undefined);
+        }
+        let pieces: Vec<String> = raw
+            .split(|c| *c == b'*')
+            .map(unescape)
+            .collect::<Result<_, _>>()?;
+        Ok(match op {
+            b'>' => Filter::GreaterOrEqual(attr, unescape(raw)?),
+            b'<' => Filter::LessOrEqual(attr, unescape(raw)?),
+            b'~' => Filter::Equal(attr, unescape(raw)?),
+            _ if raw == b"*" => Filter::Present(attr),
+            _ if pieces.len() == 1 => Filter::Equal(attr, pieces[0].clone()),
+            _ => {
+                let n = pieces.len();
+                Filter::Substring {
+                    attr,
+                    initial: Some(pieces[0].clone()).filter(|p| !p.is_empty()),
+                    any: pieces[1..n - 1]
+                        .iter()
+                        .filter(|p| !p.is_empty())
+                        .cloned()
+                        .collect(),
+                    last: Some(pieces[n - 1].clone()).filter(|p| !p.is_empty()),
+                }
+            }
+        })
+    }
+}
+
+/// RFC 4515 §3: `\XX` is a hex-escaped byte.
+fn unescape(raw: &[u8]) -> Result<String, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' {
+            let hex = raw.get(i + 1..i + 3).ok_or("truncated escape")?;
+            let s = std::str::from_utf8(hex).map_err(|e| e.to_string())?;
+            out.push(u8::from_str_radix(s, 16).map_err(|_| format!("bad escape \\{s}"))?);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alice() -> Entry {
+        Entry::new("uid=alice,dc=x")
+            .with("uid", &["alice"])
+            .with("cn", &["Alice Santos"])
+            .with("objectClass", &["inetOrgPerson"])
+            .with("uidNumber", &["1001"])
+    }
+
+    #[test]
+    fn evaluates_filters() {
+        let e = alice();
+        assert!(Filter::Equal("UID".into(), "ALICE".into()).matches(&e));
+        assert!(Filter::Present("objectClass".into()).matches(&e));
+        assert!(!Filter::Present("mail".into()).matches(&e));
+        let sub = |i: Option<&str>, a: &[&str], l: Option<&str>| Filter::Substring {
+            attr: "cn".into(),
+            initial: i.map(Into::into),
+            any: a.iter().map(|s| s.to_string()).collect(),
+            last: l.map(Into::into),
+        };
+        assert!(sub(Some("ali"), &[], None).matches(&e));
+        assert!(sub(None, &["ce s"], Some("tos")).matches(&e));
+        assert!(!sub(Some("bob"), &[], None).matches(&e));
+        assert!(Filter::GreaterOrEqual("uidNumber".into(), "999".into()).matches(&e));
+        assert!(!Filter::LessOrEqual("uidNumber".into(), "999".into()).matches(&e));
+        let and = Filter::And(vec![
+            Filter::Equal("uid".into(), "alice".into()),
+            Filter::Not(Box::new(Filter::Present("mail".into()))),
+        ]);
+        assert!(and.matches(&e));
+        assert!(!Filter::Undefined.matches(&e));
+    }
+
+    #[test]
+    fn parses_rfc4515_strings() {
+        assert_eq!(
+            parse("(uid=juan)").unwrap(),
+            Filter::Equal("uid".into(), "juan".into())
+        );
+        assert_eq!(parse("(mail=*)").unwrap(), Filter::Present("mail".into()));
+        assert_eq!(
+            parse(r"(cn=a\2ab)").unwrap(),
+            Filter::Equal("cn".into(), "a*b".into())
+        );
+        assert_eq!(
+            parse("(cn=jo*n*dc)").unwrap(),
+            Filter::Substring {
+                attr: "cn".into(),
+                initial: Some("jo".into()),
+                any: vec!["n".into()],
+                last: Some("dc".into())
+            }
+        );
+        assert_eq!(
+            parse("(&(objectClass=person)(!(uidNumber>=1000)))").unwrap(),
+            Filter::And(vec![
+                Filter::Equal("objectClass".into(), "person".into()),
+                Filter::Not(Box::new(Filter::GreaterOrEqual(
+                    "uidNumber".into(),
+                    "1000".into()
+                ))),
+            ])
+        );
+        assert_eq!(parse("(cn:caseExactMatch:=x)").unwrap(), Filter::Undefined);
+        for bad in [
+            "uid=juan",
+            "(uid=juan",
+            "()",
+            "(=x)",
+            "(uid=a)(b=c)",
+            r"(cn=\zz)",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+}

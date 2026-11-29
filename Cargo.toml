@@ -1,0 +1,18 @@
+[package]
+name = "talaan-core"
+description = "Talaan's directory model and use cases: no I/O, no protocols"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/talaan-dev/talaan-core"
+readme = "README.md"
+keywords = ["ldap", "directory", "talaan"]
+
+[dependencies]
+argon2 = "0.6.0"
+base64 = "0.23.1"
+humantime = "2.4.0"
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["v4"] }

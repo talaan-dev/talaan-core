@@ -1,0 +1,13 @@
+//! Talaan's directory model and use cases. No I/O and no protocol types live here;
+//! adapters (LDAP, SCIM, HTTP, storage) depend on this crate, never the other way.
+
+pub mod application;
+pub mod domain;
+
+pub use application::directory::{AS_OF_CONTROL_OID, AsOf, DirError, Directory, Principal, Scope};
+pub use application::ports::{EntryStore, EventSink, NoObserver, Observer, StoreError};
+pub use domain::{
+    entry::{Entry, Modification},
+    event::{DirectoryEvent, EventKind, PendingEvent},
+    filter::Filter,
+};

@@ -1,0 +1,114 @@
+//! Distinguished names (RFC 4514), normalised for comparison.
+
+use thiserror::Error;
+
+#[derive(Debug, Error, PartialEq)]
+#[error("invalid DN: {0}")]
+pub struct DnError(pub String);
+
+/// Split on commas that are not escaped with a backslash.
+fn split_rdns(dn: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut escaped) = (0, false);
+    for (i, c) in dn.char_indices() {
+        match c {
+            '\\' if !escaped => escaped = true,
+            ',' if !escaped => {
+                out.push(&dn[start..i]);
+                start = i + 1;
+            }
+            _ => escaped = false,
+        }
+    }
+    out.push(&dn[start..]);
+    out
+}
+
+/// Normalise a DN: lower-case attribute types and values, trim spaces.
+/// The empty DN is valid (it names the root DSE).
+// shortcut: values are compared case-insensitively (caseIgnoreMatch) and
+// multi-valued RDNs (a+b) are kept as one string; upgrade with a schema.
+pub fn normalize(dn: &str) -> Result<String, DnError> {
+    let dn = dn.trim();
+    if dn.is_empty() {
+        return Ok(String::new());
+    }
+    let mut parts = Vec::new();
+    for rdn in split_rdns(dn) {
+        let (attr, value) = rdn.split_once('=').ok_or_else(|| DnError(dn.to_string()))?;
+        let (attr, value) = (attr.trim(), value.trim());
+        if attr.is_empty() || value.is_empty() {
+            return Err(DnError(dn.to_string()));
+        }
+        parts.push(format!("{}={}", attr.to_lowercase(), value.to_lowercase()));
+    }
+    Ok(parts.join(","))
+}
+
+/// The parent of a normalised DN, or `None` at the top.
+pub fn parent(norm: &str) -> Option<&str> {
+    let rdns = split_rdns(norm);
+    if rdns.len() < 2 {
+        return None;
+    }
+    Some(&norm[rdns[0].len() + 1..])
+}
+
+/// The first RDN of a DN as (attribute, value), keeping the original case of the value.
+pub fn rdn(dn: &str) -> Option<(String, String)> {
+    let first = split_rdns(dn.trim())[0];
+    let (a, v) = first.split_once('=')?;
+    Some((a.trim().to_lowercase(), v.trim().to_string()))
+}
+
+/// True when `dn` equals `base` or sits anywhere below it (both normalised).
+pub fn is_within(dn: &str, base: &str) -> bool {
+    base.is_empty() || dn == base || dn.ends_with(&format!(",{base}"))
+}
+
+/// Escape a value for use inside an RDN (RFC 4514 §2.4).
+pub fn escape_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for (i, c) in v.chars().enumerate() {
+        if matches!(c, ',' | '+' | '"' | '\\' | '<' | '>' | ';' | '=')
+            || (i == 0 && (c == ' ' || c == '#'))
+        {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalises_case_and_spaces() {
+        assert_eq!(
+            normalize(" UID=Alice , ou=People,DC=Example,dc=org").unwrap(),
+            "uid=alice,ou=people,dc=example,dc=org"
+        );
+        assert_eq!(normalize("").unwrap(), "");
+        assert!(normalize("nonsense").is_err());
+        assert!(normalize("cn=,dc=x").is_err());
+    }
+
+    #[test]
+    fn escaped_comma_stays_in_value() {
+        let n = normalize(r"cn=Doe\, John,dc=x").unwrap();
+        assert_eq!(n, r"cn=doe\, john,dc=x");
+        assert_eq!(parent(&n), Some("dc=x"));
+    }
+
+    #[test]
+    fn parent_and_within() {
+        assert_eq!(parent("uid=a,ou=p,dc=x"), Some("ou=p,dc=x"));
+        assert_eq!(parent("dc=x"), None);
+        assert!(is_within("uid=a,ou=p,dc=x", "dc=x"));
+        assert!(is_within("dc=x", "dc=x"));
+        assert!(!is_within("dc=xx", "dc=x"));
+        assert_eq!(escape_value("a,b"), r"a\,b");
+    }
+}
