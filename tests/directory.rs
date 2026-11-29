@@ -1253,3 +1253,49 @@ fn nested_groups_widen_access_rules_only_when_on() {
         );
     }
 }
+
+#[test]
+fn nested_access_follows_stored_member_forms_and_later_changes() {
+    let rules = vec![
+        AclRule::new(
+            "ou=projects,dc=x",
+            "group:cn=everyone,ou=groups,dc=x",
+            &["read", "add"],
+            None,
+        )
+        .unwrap(),
+    ];
+    let (_, d) = dir_with(|d| d.with_nested_groups(true).with_acl(rules, true));
+    let a = admin();
+    d.add(&a, person("ann")).unwrap();
+    d.add(
+        &a,
+        Entry::new("ou=projects,dc=x").with("objectClass", &["organizationalUnit"]),
+    )
+    .unwrap();
+    let g = |cn: &str, members: &[&str]| {
+        Entry::new(format!("cn={cn},ou=groups,dc=x"))
+            .with("objectClass", &["groupOfNames"])
+            .with("cn", &[cn])
+            .with("member", members)
+    };
+    // The member value is stored with a space and capitals; the parent group still counts.
+    d.add(&a, g("devs", &["uid=ann, ou=People,dc=x"])).unwrap();
+    d.add(&a, g("everyone", &["cn=devs,ou=groups,dc=x"]))
+        .unwrap();
+    let ann = d
+        .bind(&Client::default(), "uid=ann,ou=people,dc=x", "ann-password")
+        .unwrap();
+    let p = |n: &str| {
+        Entry::new(format!("ou={n},ou=projects,dc=x")).with("objectClass", &["organizationalUnit"])
+    };
+    d.add(&ann, p("one")).unwrap();
+    // Leaving the group takes effect at once (the cached membership is dropped on any write).
+    d.modify(
+        &a,
+        "cn=devs,ou=groups,dc=x",
+        &[Modification::Replace("member".into(), vec![])],
+    )
+    .unwrap();
+    assert_eq!(d.add(&ann, p("two")), Err(DirError::InsufficientAccess));
+}

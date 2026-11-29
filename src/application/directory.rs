@@ -182,6 +182,8 @@ pub struct Directory {
     schema: bool,
     /// memberOf and access rules follow groups that are members of groups.
     nested_groups: bool,
+    /// user dn -> (head when computed, normalised nested groups); see nested_groups_of.
+    group_cache: Mutex<std::collections::HashMap<String, (u64, Vec<String>)>>,
     /// Set on replicas: failed logins are reported to the primary.
     failure_reporter: Option<Arc<dyn FailureReporter>>,
     /// The newest sequence number seen, and a signal when it moves (long-poll readers).
@@ -332,6 +334,7 @@ impl Directory {
             policy,
             schema: true,
             nested_groups: false,
+            group_cache: Mutex::new(std::collections::HashMap::new()),
             consensus: None,
             failure_reporter: None,
             head_seen: Mutex::new(0),
@@ -758,11 +761,42 @@ impl Directory {
         // Nested: also through groups that are members of `group` (memberUid stays direct).
         direct
             || (self.nested_groups
-                && dn::normalize(group).is_ok_and(|group| {
-                    self.groups_at(user, user, None, true)
-                        .iter()
-                        .any(|g| dn::normalize(g).is_ok_and(|g| g == group))
-                }))
+                && dn::normalize(group)
+                    .is_ok_and(|group| self.nested_groups_of(user).contains(&group)))
+    }
+
+    /// The normalised groups `user` is in, nested included. Access checks ask this once per
+    /// rule and entry, so the answer is cached per user until the next change to the
+    /// directory (any write moves the head; group membership only changes by writes).
+    fn nested_groups_of(&self, user: &str) -> Vec<String> {
+        let head = self.store.head().unwrap_or(0);
+        {
+            let cache = self.group_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, groups)) = cache.get(user)
+                && *at == head
+            {
+                return groups.clone();
+            }
+        }
+        // Look groups up by the member value as stored too, which may differ from the
+        // normalised form (spaces, case).
+        let shown = self
+            .store
+            .get(user)
+            .ok()
+            .flatten()
+            .map_or_else(|| user.to_string(), |e| e.dn);
+        let groups: Vec<String> = self
+            .groups_at(&shown, user, None, true)
+            .iter()
+            .filter_map(|g| dn::normalize(g).ok())
+            .collect();
+        let mut cache = self.group_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 1024 {
+            cache.clear(); // shortcut: whole-cache reset, fine until thousands of active users
+        }
+        cache.insert(user.to_string(), (head, groups.clone()));
+        groups
     }
 
     fn requester<'a>(who: &'a Principal) -> Requester<'a> {
