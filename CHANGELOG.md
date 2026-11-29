@@ -14,8 +14,14 @@ All notable changes to this project are documented here. The format follows
   build can verify.
 
 ### Security
-- A recognised hash that cannot be verified (`{MD5}`, `{CRYPT}` with DES or MD5, `{CLEARTEXT}`, ...) is stored
-  as given and never verifies, instead of being hashed as if it were the password.
+- Only the admin (imports, restores, SCIM provisioning) may store a value that is already a hash. Anyone else's
+  new `userPassword` is hashed as the text it is, so nobody can plant a weak or hostile hash.
+- Stored work factors are capped (PBKDF2 2,000,000 rounds, sha-crypt 5,000,000, bcrypt cost 16): a hash past a
+  cap never verifies, so one stored value cannot stall logins.
+- A recognised hash this build cannot verify (`{MD5}`, `{CLEARTEXT}`, `{CRYPT}` with DES or MD5, ...) is
+  replaced by the marker `{UNSUPPORTED}<scheme>`: no clear text or weak hash is kept, and it never verifies.
+  Before, it was hashed as if it were the password.
+- The upgrade to Argon2id at login hashes outside the write lock and swaps only the exact old value.
 
 ## [0.3.0] - 2026-11-30
 

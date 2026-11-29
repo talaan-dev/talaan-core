@@ -506,24 +506,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[patch.unused]]
-name = "talaan-store-redb"
-version = "0.3.0"
-
-[[patch.unused]]
-name = "talaan-ldap"
-version = "0.3.0"
-
-[[patch.unused]]
 name = "talaan-gateway"
 version = "0.3.0"
 
 [[patch.unused]]
-name = "talaan-raft"
+name = "talaan-mcp"
 version = "0.4.0"
-
-[[patch.unused]]
-name = "talaan"
-version = "0.3.3"
 
 [[patch.unused]]
 name = "talaan-scim"
@@ -534,6 +522,10 @@ name = "talaan-replica"
 version = "0.3.0"
 
 [[patch.unused]]
+name = "talaan-web"
+version = "0.4.0"
+
+[[patch.unused]]
 name = "talaan-metrics"
 version = "0.3.0"
 
@@ -542,9 +534,29 @@ name = "talaan-api"
 version = "0.3.0"
 
 [[patch.unused]]
-name = "talaan-otel"
-version = "0.3.0"
+name = "talaan-proxy"
+version = "0.4.0"
 
 [[patch.unused]]
 name = "talaan-webhook"
 version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan-store-redb"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan-raft"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-otel"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan-ldap"
+version = "0.4.0"

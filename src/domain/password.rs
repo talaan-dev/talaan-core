@@ -68,10 +68,15 @@ pub fn scheme(v: &str) -> Option<Scheme> {
     const LEGACY: bool = cfg!(feature = "legacy-hashes");
     let tag = v.strip_prefix('{')?.split_once('}')?.0.to_ascii_uppercase();
     let rest = &v[tag.len() + 2..];
-    let known = |name, supported| {
+    // A work factor past the caps never verifies: one stored hash must not stall logins.
+    #[cfg(feature = "legacy-hashes")]
+    let ok = legacy::cost_ok(&tag, rest);
+    #[cfg(not(feature = "legacy-hashes"))]
+    let ok = true;
+    let known = |name, supported: bool| {
         Some(Scheme {
             name,
-            supported,
+            supported: supported && ok,
             legacy: true,
         })
     };
@@ -101,9 +106,16 @@ pub fn scheme(v: &str) -> Option<Scheme> {
             _ => known("CRYPT-OTHER", false),
         },
         // Weak or not hashes at all: stored but never verified, users get a new password.
-        "MD5" | "SMD5" | "CLEARTEXT" | "SASL" | "K5KEY" | "NS-MTA-MD5" | "UNIX" | "LANMAN" => {
-            known("UNSUPPORTED", false)
-        }
+        "MD5" => known("MD5", false),
+        "SMD5" => known("SMD5", false),
+        "CLEARTEXT" => known("CLEARTEXT", false),
+        "SASL" => known("SASL", false),
+        "K5KEY" => known("K5KEY", false),
+        "NS-MTA-MD5" => known("NS-MTA-MD5", false),
+        "UNIX" => known("UNIX", false),
+        "LANMAN" => known("LANMAN", false),
+        // Our own marker for one of those, kept without its payload.
+        "UNSUPPORTED" => known("UNSUPPORTED", false),
         // Not a scheme we know: a plain-text password that happens to start with `{`.
         _ => None,
     }
@@ -146,11 +158,53 @@ mod legacy {
     use sha1::Sha1;
     use sha2::{Digest, Sha256, Sha384, Sha512};
 
+    /// Work-factor caps for stored hashes, far above what real directories use.
+    const MAX_PBKDF2_ROUNDS: u32 = 2_000_000;
+    const MAX_SHACRYPT_ROUNDS: u32 = 5_000_000;
+    const MAX_BCRYPT_COST: u32 = 16;
+
+    /// The stored work factor is within the caps (true for schemes without one).
+    pub fn cost_ok(tag: &str, rest: &str) -> bool {
+        let rounds = |r: Option<&str>| r.and_then(|r| r.parse::<u32>().ok());
+        match tag {
+            "PBKDF2-SHA1" | "PBKDF2" | "PBKDF2-SHA256" | "PBKDF2-SHA512" => {
+                rounds(rest.split('$').next()).is_some_and(|r| r <= MAX_PBKDF2_ROUNDS)
+            }
+            "PBKDF2_SHA256" => STANDARD
+                .decode(rest.trim())
+                .ok()
+                .and_then(|raw| {
+                    raw.get(..4)
+                        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                })
+                .is_some_and(|r| r <= MAX_PBKDF2_ROUNDS),
+            "CRYPT" => match rest.get(..3) {
+                // `$6$rounds=N$salt$hash`; without `rounds=` the default is 5000.
+                Some("$6$" | "$5$") => match rest[3..].strip_prefix("rounds=") {
+                    Some(r) => {
+                        rounds(r.split('$').next()).is_some_and(|r| r <= MAX_SHACRYPT_ROUNDS)
+                    }
+                    None => true,
+                },
+                // `$2b$NN$...`
+                Some("$2a" | "$2b" | "$2y") => {
+                    rounds(rest.get(4..6)).is_some_and(|c| c <= MAX_BCRYPT_COST)
+                }
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+
     pub fn verify(pw: &[u8], stored: &str) -> bool {
         let Some((tag, rest)) = stored.strip_prefix('{').and_then(|s| s.split_once('}')) else {
             return false;
         };
-        match tag.to_ascii_uppercase().as_str() {
+        let tag = tag.to_ascii_uppercase();
+        if !cost_ok(&tag, rest) {
+            return false;
+        }
+        match tag.as_str() {
             "SSHA" => salted::<Sha1>(pw, rest),
             "SSHA256" => salted::<Sha256>(pw, rest),
             "SSHA384" => salted::<Sha384>(pw, rest),
@@ -328,6 +382,20 @@ mod tests {
             "U*V",
             "{CRYPT}$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"
         ));
+        // Work factors past the caps never verify (and are reported as unsupported).
+        for v in [
+            "{PBKDF2-SHA512}4294967295$AAECAwQFBgcICQoLDA0ODw$AAAA",
+            "{CRYPT}$6$rounds=999999999$salt$hash",
+            "{CRYPT}$2b$31$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW",
+        ] {
+            assert!(!scheme(v).unwrap().supported, "{v}");
+            assert!(!verify(pw, v), "{v}");
+        }
+        assert!(
+            scheme("{CRYPT}$6$rounds=5000$saltsalt$x")
+                .unwrap()
+                .supported
+        );
         // Corrupt values never verify and never panic.
         for v in [
             "{SSHA}!!!",

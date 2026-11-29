@@ -1046,16 +1046,50 @@ fn migrated_password_hashes_log_in_and_are_upgraded() {
         "still works"
     );
 
-    // A hash this build cannot verify is kept as is and never works as a password.
+    // A hash this build cannot verify becomes an unusable marker: no clear text is kept, and
+    // the old value never works as a password.
     let mut ann = person("ann");
-    ann.set("userPassword", vec!["{MD5}X03MO1qnZdYdgyfeuILPmQ==".into()]);
+    ann.set("userPassword", vec!["{CLEARTEXT}ann-secret".into()]);
     d.add(&admin(), ann).unwrap();
+    let ann_pw = store
+        .get("uid=ann,ou=people,dc=x")
+        .unwrap()
+        .unwrap()
+        .get("userPassword")
+        .unwrap()
+        .to_vec();
+    assert_eq!(ann_pw, vec!["{UNSUPPORTED}CLEARTEXT".to_string()]);
+    for pw in [
+        "ann-secret",
+        "{CLEARTEXT}ann-secret",
+        "{UNSUPPORTED}CLEARTEXT",
+    ] {
+        assert_eq!(
+            d.bind(&c, "uid=ann,ou=people,dc=x", pw),
+            Err(DirError::InvalidCredentials)
+        );
+    }
+
+    // Only the admin may store a hash. A user who sets their own password to something that
+    // looks like a hash gets exactly that text as the password (Argon2id), not the hash.
+    let juan_p = Principal::User("uid=juan,ou=people,dc=x".into());
+    d.modify(
+        &juan_p,
+        "uid=juan,ou=people,dc=x",
+        &[Modification::Replace(
+            "userPassword".into(),
+            vec![ssha.into()],
+        )],
+    )
+    .unwrap();
+    assert!(stored(&store)[0].starts_with("{ARGON2}"));
+    assert!(
+        d.bind(&c, "uid=juan,ou=people,dc=x", ssha).is_ok(),
+        "the literal text is the password"
+    );
     assert_eq!(
-        d.bind(
-            &c,
-            "uid=ann,ou=people,dc=x",
-            "{MD5}X03MO1qnZdYdgyfeuILPmQ=="
-        ),
-        Err(DirError::InvalidCredentials)
+        d.bind(&c, "uid=juan,ou=people,dc=x", "Juan-pass-123"),
+        Err(DirError::InvalidCredentials),
+        "the planted hash does not work"
     );
 }

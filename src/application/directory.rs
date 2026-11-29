@@ -209,15 +209,18 @@ fn is_operational(name: &str) -> bool {
     OPERATIONAL.contains(&name.to_lowercase().as_str())
 }
 
-fn hash_passwords(values: Vec<String>) -> Vec<String> {
+/// Hash new `userPassword` values. Only the admin (imports, restores, SCIM provisioning) may
+/// store a value that is already a hash; anyone else's value is hashed as the password it is,
+/// so nobody can plant a weak or hostile hash. A recognised hash this build cannot verify is
+/// replaced by an unusable marker, so no clear text or weak hash is kept.
+fn hash_passwords(values: Vec<String>, admin: bool) -> Vec<String> {
     values
         .into_iter()
-        .map(|v| {
-            if password::is_hashed(&v) {
-                v
-            } else {
-                password::hash(&v)
-            }
+        .map(|v| match password::scheme(&v) {
+            Some(s) if admin && s.supported => v,
+            Some(s) if admin => format!("{{UNSUPPORTED}}{}", s.name),
+            _ if admin && password::is_hashed(&v) => v,
+            _ => password::hash(&v),
         })
         .collect()
 }
@@ -656,34 +659,30 @@ impl Directory {
         let Ok(Some(e)) = self.store.get(dn) else {
             return;
         };
-        if !e
+        // The slow work (verify, Argon2) happens before taking the write lock.
+        let Some(old) = e
             .get("userPassword")
-            .is_some_and(|vs| vs.iter().any(legacy))
-        {
+            .and_then(|vs| vs.iter().find(|h| legacy(h) && password::verify(pw, h)))
+            .cloned()
+        else {
             return;
-        }
+        };
+        let new = password::hash(pw);
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        // Swap exactly that value, and only if nobody changed it meanwhile.
         let Ok(Some(mut e)) = self.store.get(dn) else {
             return;
         };
         let Some(values) = e.get("userPassword").map(<[String]>::to_vec) else {
             return;
         };
-        let mut changed = false;
-        let values: Vec<String> = values
-            .into_iter()
-            .map(|h| {
-                if legacy(&h) && password::verify(pw, &h) {
-                    changed = true;
-                    password::hash(pw)
-                } else {
-                    h
-                }
-            })
-            .collect();
-        if !changed {
+        if !values.contains(&old) {
             return;
         }
+        let values = values
+            .into_iter()
+            .map(|h| if h == old { new.clone() } else { h })
+            .collect();
         e.set("userPassword", values);
         let ev = self.pending(
             &Principal::Admin(SYSTEM_ACTOR.into()),
@@ -1239,7 +1238,10 @@ impl Directory {
         expand_object_classes(&mut entry);
         self.check_schema(&entry)?;
         if let Some(pw) = entry.get("userPassword").map(<[String]>::to_vec) {
-            entry.set("userPassword", hash_passwords(pw));
+            entry.set(
+                "userPassword",
+                hash_passwords(pw, matches!(who, Principal::Admin(_))),
+            );
         }
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         if self.store.get(&norm)?.is_some() {
@@ -1287,10 +1289,16 @@ impl Directory {
         for m in mods {
             let m = match m {
                 Modification::Add(n, v) if n.eq_ignore_ascii_case("userpassword") => {
-                    Modification::Add(n.clone(), hash_passwords(v.clone()))
+                    Modification::Add(
+                        n.clone(),
+                        hash_passwords(v.clone(), matches!(who, Principal::Admin(_))),
+                    )
                 }
                 Modification::Replace(n, v) if n.eq_ignore_ascii_case("userpassword") => {
-                    Modification::Replace(n.clone(), hash_passwords(v.clone()))
+                    Modification::Replace(
+                        n.clone(),
+                        hash_passwords(v.clone(), matches!(who, Principal::Admin(_))),
+                    )
                 }
                 other => other.clone(),
             };
