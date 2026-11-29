@@ -5,7 +5,7 @@
 use super::{dn, entry::Entry};
 
 /// (class, required attributes). Superclasses are listed too; entries get them added on write.
-const REQUIRED: &[(&str, &[&str])] = &[
+pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
     ("person", &["cn", "sn"]),
     ("organizationalunit", &["ou"]),
     ("organization", &["o"]),
@@ -31,16 +31,32 @@ pub enum Syntax {
     LdapUrl,
 }
 
-/// The syntax of well-known attributes; anything else is free text.
+/// Well-known attributes and their syntax; anything else is free text.
+pub(crate) const SYNTAX: &[(&str, Syntax)] = &[
+    ("uidnumber", Syntax::Integer),
+    ("gidnumber", Syntax::Integer),
+    ("shadowlastchange", Syntax::Integer),
+    ("shadowmin", Syntax::Integer),
+    ("shadowmax", Syntax::Integer),
+    ("shadowwarning", Syntax::Integer),
+    ("shadowinactive", Syntax::Integer),
+    ("shadowexpire", Syntax::Integer),
+    ("shadowflag", Syntax::Integer),
+    ("member", Syntax::Dn),
+    ("owner", Syntax::Dn),
+    ("manager", Syntax::Dn),
+    ("seealso", Syntax::Dn),
+    ("secretary", Syntax::Dn),
+    ("roleoccupant", Syntax::Dn),
+    ("talaanlockeduntil", Syntax::GeneralizedTime),
+    ("pwdaccountlockedtime", Syntax::GeneralizedTime),
+    ("ref", Syntax::LdapUrl),
+];
+
+/// The syntax of a well-known attribute; `None` for free text.
 pub fn syntax_of(attr: &str) -> Option<Syntax> {
-    Some(match attr.to_ascii_lowercase().as_str() {
-        "uidnumber" | "gidnumber" | "shadowlastchange" | "shadowmin" | "shadowmax"
-        | "shadowwarning" | "shadowinactive" | "shadowexpire" | "shadowflag" => Syntax::Integer,
-        "member" | "owner" | "manager" | "seealso" | "secretary" | "roleoccupant" => Syntax::Dn,
-        "talaanlockeduntil" | "pwdaccountlockedtime" => Syntax::GeneralizedTime,
-        "ref" => Syntax::LdapUrl,
-        _ => return None,
-    })
+    let a = attr.to_ascii_lowercase();
+    SYNTAX.iter().find(|(n, _)| *n == a).map(|(_, s)| *s)
 }
 
 fn valid(syntax: Syntax, v: &str) -> bool {
