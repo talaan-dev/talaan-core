@@ -1,6 +1,8 @@
 //! Directory use cases. Every protocol adapter (LDAP, SCIM, HTTP) goes through here.
 
-use super::ports::{EntryStore, EventSink, NoObserver, Observer, StoreError};
+use super::ports::{
+    Consensus, EntryStore, EventSink, FailureReporter, NoObserver, Observer, StoreError,
+};
 use crate::domain::{
     acl::{Acl, Requester, Right, Rule, Visible},
     dn::{self, Scope},
@@ -11,7 +13,8 @@ use crate::domain::{
     password,
 };
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Object identifier of Talaan's "as of" search control. Value: a log sequence number
@@ -23,6 +26,8 @@ pub const PASSWORD_MODIFY_OID: &str = "1.3.6.1.4.1.4203.1.11.1";
 pub const STARTTLS_OID: &str = "1.3.6.1.4.1.1466.20037";
 const SYSTEM_ACTOR: &str = "cn=talaan";
 pub const API_ACTOR: &str = "cn=api";
+/// Set by the primary when an account locks; every server refuses logins until this time.
+pub const LOCKED_UNTIL: &str = "talaanLockedUntil";
 
 /// Attributes that hold DNs of other entries; kept in step when those entries are renamed
 /// or deleted (referential integrity).
@@ -105,13 +110,20 @@ pub enum DirError {
     /// This server is a read-only replica; writes go to the primary at this URL.
     #[error("read-only replica; send writes to {0}")]
     Referral(String),
+    /// No server can accept writes right now (e.g. a cluster without a leader). Retry later.
+    #[error("unavailable: {0}")]
+    Unavailable(String),
     #[error("{0}")]
     Internal(String),
 }
 
 impl From<StoreError> for DirError {
     fn from(e: StoreError) -> Self {
-        DirError::Internal(e.0)
+        // Asking for history that `talaan compact` removed is the caller's problem, not ours.
+        match e.0.strip_prefix("compacted: ") {
+            Some(msg) => DirError::Unwilling(msg.to_string()),
+            None => DirError::Internal(e.0),
+        }
     }
 }
 
@@ -164,6 +176,15 @@ pub struct Directory {
     /// One writer at a time, so checks and commit see the same state.
     write: Mutex<()>,
     clock: fn() -> u64,
+    policy: BindPolicy,
+    consensus: Option<Arc<dyn Consensus>>,
+    /// Enforce schema rules (required attributes, value syntax) on writes.
+    schema: bool,
+    /// Set on replicas: failed logins are reported to the primary.
+    failure_reporter: Option<Arc<dyn FailureReporter>>,
+    /// The newest sequence number seen, and a signal when it moves (long-poll readers).
+    head_seen: Mutex<u64>,
+    advanced: Condvar,
 }
 
 fn now_ms() -> u64 {
@@ -248,7 +269,11 @@ fn mod_attr(m: &Modification) -> &str {
 
 /// Keep only the requested attributes (RFC 4511 §4.5.1.8). Secrets are always dropped.
 pub fn select(entry: &Entry, attrs: &[String]) -> Entry {
-    let wanted: Vec<String> = attrs.iter().map(|a| a.to_lowercase()).collect();
+    // `userCertificate;binary` asks for `userCertificate` (RFC 4522 transfer option).
+    let wanted: Vec<String> = attrs
+        .iter()
+        .map(|a| a.split(';').next().unwrap_or(a).to_lowercase())
+        .collect();
     let all_user = wanted.is_empty() || wanted.iter().any(|a| a == "*");
     let all_oper = wanted.iter().any(|a| a == "+");
     let mut out = entry.redacted();
@@ -302,6 +327,12 @@ impl Directory {
             root_dse_extras: vec![],
             write: Mutex::new(()),
             clock: now_ms,
+            policy,
+            schema: true,
+            consensus: None,
+            failure_reporter: None,
+            head_seen: Mutex::new(0),
+            advanced: Condvar::new(),
         })
     }
 
@@ -339,7 +370,26 @@ impl Directory {
         self
     }
 
+    /// Turn schema checks on writes on (the default) or off (to import imperfect data).
+    pub fn with_schema(mut self, enforce: bool) -> Self {
+        self.schema = enforce;
+        self
+    }
+
+    fn check_schema(&self, e: &Entry) -> Result<(), DirError> {
+        if self.schema {
+            crate::domain::schema::check(e).map_err(DirError::ObjectClassViolation)?;
+        }
+        Ok(())
+    }
+
+    pub fn with_failure_reporter(mut self, r: Arc<dyn FailureReporter>) -> Self {
+        self.failure_reporter = Some(r);
+        self
+    }
+
     pub fn with_bind_policy(mut self, p: BindPolicy) -> Self {
+        self.policy = p;
         self.account_guard =
             FailureGuard::new(p.account_failures, p.window_ms, p.account_lockout_ms);
         self.ip_guard = FailureGuard::new(p.ip_failures, p.window_ms, p.ip_lockout_ms);
@@ -391,10 +441,42 @@ impl Directory {
     }
 
     fn ensure_writable(&self) -> Result<(), DirError> {
-        match &self.read_only {
-            Some(url) => Err(DirError::Referral(url.clone())),
+        if let Some(url) = &self.read_only {
+            return Err(DirError::Referral(url.clone()));
+        }
+        match &self.consensus {
+            Some(c) => c.writable(),
             None => Ok(()),
         }
+    }
+
+    /// Route every write through a consensus layer (a Raft cluster).
+    pub fn with_consensus(mut self, c: Arc<dyn Consensus>) -> Self {
+        self.consensus = Some(c);
+        self
+    }
+
+    /// Apply a batch the consensus layer has agreed on. Called on every member by the state
+    /// machine; no validation and no write lock (the leader holds it while it waits).
+    pub fn apply_committed(
+        &self,
+        batch: Vec<PendingEvent>,
+    ) -> Result<Vec<DirectoryEvent>, DirError> {
+        let before: Vec<Option<Entry>> = batch
+            .iter()
+            .map(|p| self.store.get(&p.dn))
+            .collect::<Result<_, _>>()?;
+        let done = self.store.commit_batch(batch)?;
+        for (ev, b) in done.iter().zip(before.iter()) {
+            self.note_unlock(&ev.dn, b.as_ref(), ev.entry.as_ref());
+            for s in &self.sinks {
+                s.publish(ev);
+            }
+        }
+        if let Some(last) = done.last() {
+            self.signal(last.seq);
+        }
+        Ok(done)
     }
 
     // ---------- protection ----------
@@ -465,6 +547,12 @@ impl Directory {
             self.store
                 .get(&norm)?
                 .filter(|e| {
+                    // Locked cluster-wide by the primary until a time: refuse even a right password.
+                    if e.first(LOCKED_UNTIL)
+                        .is_some_and(|u| u > generalized_time(now).as_str())
+                    {
+                        return false;
+                    }
                     // A disabled account (OpenLDAP ppolicy's pwdAccountLockedTime) cannot log in;
                     // it fails like a wrong password, so it does not reveal the account state.
                     e.get("pwdAccountLockedTime").is_none()
@@ -479,9 +567,20 @@ impl Directory {
                 Ok(p)
             }
             None => {
-                if self.account_guard.failure(&acct_key, now) {
+                if norm != self.admin_dn
+                    && let Some(until) = self
+                        .store
+                        .get(&norm)?
+                        .and_then(|e| e.first(LOCKED_UNTIL).map(str::to_string))
+                    && until.as_str() > generalized_time(now).as_str()
+                {
                     self.observer.throttled("bind", "account_locked");
+                    return Err(DirError::Throttled {
+                        reason: "too many failed logins for this account".into(),
+                        retry_ms: self.policy.account_lockout_ms,
+                    });
                 }
+                self.record_bind_failure(&norm, c.ip);
                 if let Some(k) = &ip_key
                     && self.ip_guard.failure(k, now)
                 {
@@ -490,6 +589,121 @@ impl Directory {
                 Err(DirError::InvalidCredentials)
             }
         }
+    }
+
+    /// Count a failed login for `dn`. A replica counts locally and reports to the primary (one
+    /// reporter, which a Raft cluster can point at its leader); on the primary, an account that
+    /// locks gets `talaanLockedUntil`, which replicates, so every server refuses it.
+    fn record_bind_failure(&self, dn: &str, ip: Option<IpAddr>) {
+        let now = (self.clock)();
+        // In a cluster, a follower is told where the leader is; a leader still catching up after
+        // an election is Unavailable and only counts locally (reporting would reach itself).
+        let follower = matches!(
+            self.consensus.as_ref().map(|c| c.writable()),
+            Some(Err(DirError::Referral(_)))
+        );
+        if self.read_only.is_some() || follower {
+            // The primary (or leader) keeps the cluster-wide count; counting here too keeps an
+            // account protected on this server while the writer is unreachable.
+            if let Some(r) = &self.failure_reporter {
+                r.report_bind_failure(dn, ip);
+            }
+            if self.account_guard.failure(&format!("dn:{dn}"), now) {
+                self.observer.throttled("bind", "account_locked");
+            }
+            return;
+        }
+        if self.account_guard.failure(&format!("dn:{dn}"), now) {
+            self.observer.throttled("bind", "account_locked");
+            if dn != self.admin_dn {
+                let _ = self.lock_account(dn, now + self.policy.account_lockout_ms);
+            }
+        }
+    }
+
+    /// A failed login reported by a replica (`POST /api/v1/bind-failures`). Admin only.
+    pub fn record_remote_bind_failure(
+        &self,
+        who: &Principal,
+        dn: &str,
+        ip: Option<IpAddr>,
+    ) -> Result<(), DirError> {
+        Self::require_admin(who)?;
+        self.ensure_writable()?;
+        let norm = dn::normalize(dn)?;
+        self.record_bind_failure(&norm, ip);
+        Ok(())
+    }
+
+    /// When an entry loses its lock attribute (an admin unlocked it, or that change arrived
+    /// from the primary), forget this server's own failure count for it too.
+    fn note_unlock(&self, dn: &str, before: Option<&Entry>, after: Option<&Entry>) {
+        let had = before.is_some_and(|e| e.get(LOCKED_UNTIL).is_some());
+        let has = after.is_some_and(|e| e.get(LOCKED_UNTIL).is_some());
+        if had && !has {
+            self.account_guard.success(&format!("dn:{dn}"));
+        }
+    }
+
+    fn lock_account(&self, dn: &str, until_ms: u64) -> Result<(), DirError> {
+        let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut e) = self.store.get(dn)? else {
+            return Ok(());
+        };
+        e.set(LOCKED_UNTIL, vec![generalized_time(until_ms)]);
+        let ev = self.pending(
+            &Principal::Admin(SYSTEM_ACTOR.into()),
+            dn.to_string(),
+            EventKind::Modified,
+            Some(e),
+            None,
+        );
+        self.commit_all(vec![ev]).map(|_| ())
+    }
+
+    /// Block until the log has an event after `after`, or `timeout` passes; returns the newest
+    /// sequence number. Keyed on the sequence number, so any follower (replica, Raft learner)
+    /// can long-poll with its own position.
+    pub fn wait_for_events(&self, after: u64, timeout: Duration) -> Result<u64, DirError> {
+        let current = self.store.head()?;
+        let mut h = self.head_seen.lock().unwrap_or_else(|e| e.into_inner());
+        *h = (*h).max(current);
+        let deadline = Instant::now() + timeout;
+        while *h <= after {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            h = self
+                .advanced
+                .wait_timeout(h, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        Ok(*h)
+    }
+
+    fn signal(&self, seq: u64) {
+        let mut h = self.head_seen.lock().unwrap_or_else(|e| e.into_inner());
+        *h = (*h).max(seq);
+        self.advanced.notify_all();
+    }
+
+    /// SASL EXTERNAL (RFC 4422 App. A): the TLS layer already proved who the client is with a
+    /// certificate; `bind_dn` is the login that certificate maps to. The account must exist and
+    /// be neither disabled nor locked.
+    pub fn bind_external(&self, bind_dn: &str) -> Result<Principal, DirError> {
+        let norm = dn::normalize(bind_dn).map_err(|_| DirError::InvalidCredentials)?;
+        if norm == self.admin_dn {
+            return Ok(Principal::Admin(norm));
+        }
+        let now = generalized_time((self.clock)());
+        let e = self.store.get(&norm)?.ok_or(DirError::InvalidCredentials)?;
+        let locked = e.first(LOCKED_UNTIL).is_some_and(|u| u > now.as_str());
+        if locked || e.get("pwdAccountLockedTime").is_some() {
+            return Err(DirError::InvalidCredentials);
+        }
+        Ok(Principal::User(norm))
     }
 
     /// Authenticate an HTTP `Authorization` header: `Bearer <api token>` acts as the
@@ -643,6 +857,84 @@ impl Directory {
         attrs: &[String],
         as_of: Option<AsOf>,
     ) -> Result<Vec<Entry>, DirError> {
+        Ok(self
+            .search_refs(who, base, scope, filter, attrs, as_of, false)?
+            .0)
+    }
+
+    /// The nearest entry at or above `norm` that is a referral (RFC 3296), as (its DN, URL).
+    fn referral_at_or_above(&self, norm: &str) -> Result<Option<(String, String)>, DirError> {
+        let mut cur = Some(norm.to_string());
+        while let Some(d) = cur.filter(|d| !d.is_empty()) {
+            if let Some(e) = self.store.get(&d)?
+                && e.has_value("objectClass", "referral")
+                && let Some(url) = e.first("ref")
+            {
+                return Ok(Some((d, url.to_string())));
+            }
+            cur = dn::parent(&d).map(str::to_string);
+        }
+        Ok(None)
+    }
+
+    /// Writes below a referral belong to the server it points to.
+    fn ensure_not_referred(&self, norm: &str) -> Result<(), DirError> {
+        match self.referral_at_or_above(norm)? {
+            Some((rdn, url)) if rdn != norm => Err(DirError::Referral(url)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Search, returning entries and the continuation references (RFC 3296) of subtrees held
+    /// by other servers. With `manage_dsa_it`, referral entries are returned as plain entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_refs(
+        &self,
+        who: &Principal,
+        base: &str,
+        scope: Scope,
+        filter: &Filter,
+        attrs: &[String],
+        as_of: Option<AsOf>,
+        manage_dsa_it: bool,
+    ) -> Result<(Vec<Entry>, Vec<String>), DirError> {
+        let base_norm = dn::normalize(base)?;
+        let mut refs: Vec<String> = Vec::new();
+        let mut referred: Vec<String> = Vec::new();
+        if !manage_dsa_it && !base_norm.is_empty() {
+            if let Some((_, url)) = self.referral_at_or_above(&base_norm)? {
+                return Err(DirError::Referral(url));
+            }
+            if scope != Scope::Base {
+                let rf = Filter::Equal("objectClass".into(), "referral".into());
+                for e in self.store.candidates(&base_norm, scope, &rf)? {
+                    let d = dn::normalize(&e.dn)?;
+                    if dn::in_scope(&d, &base_norm, scope) && e.has_value("objectClass", "referral")
+                    {
+                        refs.extend(e.get("ref").unwrap_or(&[]).iter().cloned());
+                        referred.push(d);
+                    }
+                }
+            }
+        }
+        let mut entries = self.search_inner(who, base, scope, filter, attrs, as_of)?;
+        if !referred.is_empty() {
+            entries.retain(|e| {
+                dn::normalize(&e.dn).is_ok_and(|d| !referred.iter().any(|r| dn::is_within(&d, r)))
+            });
+        }
+        Ok((entries, refs))
+    }
+
+    fn search_inner(
+        &self,
+        who: &Principal,
+        base: &str,
+        scope: Scope,
+        filter: &Filter,
+        attrs: &[String],
+        as_of: Option<AsOf>,
+    ) -> Result<Vec<Entry>, DirError> {
         let base = dn::normalize(base)?;
         if base.is_empty() && scope == Scope::Base {
             let dse = self.root_dse();
@@ -655,9 +947,12 @@ impl Directory {
         if *who == Principal::Anonymous && !self.acl.anonymous_may_read() {
             return Err(DirError::InsufficientAccess);
         }
-        let candidates = match as_of {
-            Some(a) => {
-                let seq = self.resolve(a)?;
+        let at_seq = match as_of {
+            Some(a) => Some(self.resolve(a)?),
+            None => None,
+        };
+        let candidates = match at_seq {
+            Some(seq) => {
                 if !base.is_empty()
                     && self
                         .store
@@ -694,7 +989,7 @@ impl Directory {
                 // Filters see only what the requester may read, so they cannot probe hidden values.
                 let mut e = self.readable(who, &d, e)?;
                 if want_member_of {
-                    self.add_member_of(&mut e, &d);
+                    self.add_member_of(&mut e, &d, at_seq);
                 }
                 filter.matches(&e).then(|| select(&e, attrs))
             })
@@ -702,15 +997,18 @@ impl Directory {
         out.sort_by(|a, b| a.dn.len().cmp(&b.dn.len()).then_with(|| a.dn.cmp(&b.dn)));
         Ok(out)
     }
-    /// Fill the computed `memberOf`: every group whose `member` or `uniqueMember` is `norm`.
-    fn add_member_of(&self, e: &mut Entry, norm: &str) {
+    /// Fill the computed `memberOf`: every group whose `member` or `uniqueMember` is `norm`,
+    /// now or (with `at`) as the groups were right after event `at`.
+    fn add_member_of(&self, e: &mut Entry, norm: &str, at: Option<u64>) {
         let mut groups: Vec<String> = Vec::new();
         for attr in ["member", "uniqueMember"] {
             for value in [e.dn.clone(), norm.to_string()] {
-                if let Ok(found) =
-                    self.store
-                        .candidates("", Scope::Sub, &Filter::Equal(attr.into(), value))
-                {
+                let f = Filter::Equal(attr.into(), value);
+                let found = match at {
+                    Some(seq) => self.store.candidates_at(seq, "", Scope::Sub, &f),
+                    None => self.store.candidates("", Scope::Sub, &f),
+                };
+                if let Ok(found) = found {
                     for g in found {
                         let refers = g.get(attr).is_some_and(|vs| {
                             vs.iter().any(|v| dn::normalize(v).is_ok_and(|n| n == norm))
@@ -821,11 +1119,18 @@ impl Directory {
     }
 
     fn commit_all(&self, evs: Vec<PendingEvent>) -> Result<Vec<DirectoryEvent>, DirError> {
+        if let Some(c) = &self.consensus {
+            // Sinks, signal and unlock bookkeeping run in apply_committed on every member.
+            return c.propose(evs);
+        }
         let done = self.store.commit_batch(evs)?;
         for ev in &done {
             for s in &self.sinks {
                 s.publish(ev);
             }
+        }
+        if let Some(last) = done.last() {
+            self.signal(last.seq);
         }
         Ok(done)
     }
@@ -833,10 +1138,13 @@ impl Directory {
     /// Apply an event replicated from the primary.
     pub fn replicate(&self, ev: &DirectoryEvent) -> Result<(), DirError> {
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let before = self.store.get(&ev.dn)?;
         self.store.import(ev)?;
+        self.note_unlock(&ev.dn, before.as_ref(), ev.entry.as_ref());
         for s in &self.sinks {
             s.publish(ev);
         }
+        self.signal(ev.seq);
         Ok(())
     }
 
@@ -858,6 +1166,7 @@ impl Directory {
                 self.suffixes.join("; ")
             )));
         }
+        self.ensure_not_referred(&norm)?;
         if !self.allows(who, Right::Add, &norm, None) {
             return Err(DirError::InsufficientAccess);
         }
@@ -878,6 +1187,7 @@ impl Directory {
         }
         entry.attrs.retain(|k, _| !is_operational(k));
         expand_object_classes(&mut entry);
+        self.check_schema(&entry)?;
         if let Some(pw) = entry.get("userPassword").map(<[String]>::to_vec) {
             entry.set("userPassword", hash_passwords(pw));
         }
@@ -908,6 +1218,7 @@ impl Directory {
     ) -> Result<DirectoryEvent, DirError> {
         self.ensure_writable()?;
         let norm = dn::normalize(target)?;
+        self.ensure_not_referred(&norm)?;
         for m in mods {
             let a = mod_attr(m);
             if is_operational(a) {
@@ -921,6 +1232,7 @@ impl Directory {
         }
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let mut entry = self.store.get(&norm)?.ok_or(DirError::NoSuchObject)?;
+        let before = entry.clone();
         let (rattr, rval) = dn::rdn(&entry.dn).ok_or(DirError::InvalidDn)?;
         for m in mods {
             let m = match m {
@@ -945,10 +1257,14 @@ impl Directory {
             ));
         }
         expand_object_classes(&mut entry);
+        self.check_schema(&entry)?;
         entry.set("modifyTimestamp", vec![generalized_time((self.clock)())]);
         entry.set("modifiersName", vec![who.dn().to_string()]);
-        let ev = self.pending(who, norm, EventKind::Modified, Some(entry), None);
-        Ok(self.commit_all(vec![ev])?.remove(0))
+        let after = entry.clone();
+        let ev = self.pending(who, norm.clone(), EventKind::Modified, Some(entry), None);
+        let done = self.commit_all(vec![ev])?.remove(0);
+        self.note_unlock(&norm, Some(&before), Some(&after));
+        Ok(done)
     }
 
     /// Events that rewrite references to `old` (in member, owner, ...) to `new`, or remove
@@ -1008,6 +1324,7 @@ impl Directory {
     pub fn delete(&self, who: &Principal, target: &str) -> Result<Vec<DirectoryEvent>, DirError> {
         self.ensure_writable()?;
         let norm = dn::normalize(target)?;
+        self.ensure_not_referred(&norm)?;
         if !self.allows(who, Right::Delete, &norm, None) {
             return Err(DirError::InsufficientAccess);
         }
@@ -1035,6 +1352,7 @@ impl Directory {
     ) -> Result<Vec<DirectoryEvent>, DirError> {
         self.ensure_writable()?;
         let old = dn::normalize(target)?;
+        self.ensure_not_referred(&old)?;
         let (new_attr, new_val) = dn::rdn(new_rdn).ok_or(DirError::InvalidDn)?;
         dn::normalize(new_rdn)?;
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
@@ -1052,6 +1370,7 @@ impl Directory {
             format!("{},{}", new_rdn.trim(), parent_display)
         };
         let new = dn::normalize(&new_display)?;
+        self.ensure_not_referred(&new)?;
         if new == old && !delete_old_rdn {
             return Ok(vec![]);
         }
@@ -1095,6 +1414,8 @@ impl Directory {
         {
             let _ = moved.apply(&Modification::Delete(oa, vec![ov]));
         }
+        // Removing the old RDN value may remove an attribute a class requires.
+        self.check_schema(&moved)?;
         moved.set("modifyTimestamp", vec![now.clone()]);
         moved.set("modifiersName", vec![who.dn().to_string()]);
         let mut evs = vec![self.pending(

@@ -7,3 +7,4 @@ pub mod event;
 pub mod filter;
 pub mod limiter;
 pub mod password;
+pub mod schema;

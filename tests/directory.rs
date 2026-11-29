@@ -119,6 +119,7 @@ fn dir_with(f: impl FnOnce(Directory) -> Directory) -> (Arc<MemStore>, Directory
 fn person(uid: &str) -> Entry {
     Entry::new(format!("uid={uid},ou=people,dc=x"))
         .with("objectClass", &["inetOrgPerson"])
+        .with("cn", &[uid])
         .with("sn", &[uid])
         .with("userPassword", &[&format!("{uid}-password")])
 }
@@ -140,6 +141,7 @@ fn rename_moves_subtree_and_fixes_group_members() {
         &a,
         Entry::new("uid=ana,ou=sales,dc=x")
             .with("objectClass", &["inetOrgPerson"])
+            .with("cn", &["ana"])
             .with("sn", &["A"]),
     )
     .unwrap();
@@ -270,6 +272,7 @@ fn access_rules_delegate_a_subtree_and_hide_attributes() {
         &boss,
         Entry::new("uid=new,ou=branch,dc=x")
             .with("objectClass", &["inetOrgPerson"])
+            .with("cn", &["new"])
             .with("sn", &["N"]),
     )
     .unwrap();
@@ -536,6 +539,45 @@ fn member_of_is_computed_and_filterable() {
         .unwrap();
     assert_eq!(r.len(), 1);
     assert_eq!(r[0].get("memberOf").unwrap(), ["cn=admins,ou=groups,dc=x"]);
+    // In the past: before kim was added to the group, memberOf was empty.
+    let before = d.store().head().unwrap() - 1;
+    d.modify(
+        &admin(),
+        "cn=admins,ou=groups,dc=x",
+        &[Modification::Add(
+            "member".into(),
+            vec!["uid=lee,ou=people,dc=x".into()],
+        )],
+    )
+    .unwrap();
+    let then = d
+        .search(
+            &admin(),
+            "uid=lee,ou=people,dc=x",
+            Scope::Base,
+            &all(),
+            &["memberOf".into()],
+            Some(talaan_core::AsOf::Seq(before)),
+        )
+        .unwrap();
+    assert!(
+        then[0].get("memberOf").is_none(),
+        "lee was not a member then"
+    );
+    let now = d
+        .search(
+            &admin(),
+            "uid=lee,ou=people,dc=x",
+            Scope::Base,
+            &all(),
+            &["memberOf".into()],
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        now[0].get("memberOf").unwrap(),
+        ["cn=admins,ou=groups,dc=x"]
+    );
     // Not returned unless asked for, like other server-managed attributes.
     let r = d
         .search(
@@ -568,6 +610,7 @@ fn several_naming_contexts() {
         &admin(),
         Entry::new("uid=o,ou=people,dc=other,dc=org")
             .with("objectClass", &["inetOrgPerson"])
+            .with("cn", &["o"])
             .with("sn", &["O"]),
     )
     .unwrap();
@@ -581,5 +624,375 @@ fn several_naming_contexts() {
             Entry::new("uid=n,dc=nope").with("objectClass", &["top"])
         ),
         Err(DirError::Unwilling(_))
+    ));
+}
+
+#[test]
+fn lockout_is_cluster_wide_through_the_log() {
+    let policy = BindPolicy {
+        account_failures: 2,
+        account_lockout_ms: 60_000,
+        ip_failures: 0,
+        ip_lockout_ms: 0,
+        window_ms: 60_000,
+    };
+    let (primary_store, primary) = dir_with(|d| d.with_bind_policy(policy));
+    primary.add(&admin(), person("max")).unwrap();
+    // A replica that reports failures to "the primary" (here: straight into it).
+    struct ToPrimary(Arc<Directory>);
+    impl FailureReporter for ToPrimary {
+        fn report_bind_failure(&self, dn: &str, ip: Option<std::net::IpAddr>) {
+            self.0
+                .record_remote_bind_failure(&Principal::Admin("cn=admin,dc=x".into()), dn, ip)
+                .unwrap();
+        }
+    }
+    let primary = Arc::new(primary);
+    let replica_store = Arc::new(MemStore::default());
+    let replica = Directory::new(
+        replica_store.clone(),
+        vec![],
+        "dc=x",
+        "cn=admin,dc=x",
+        ADMIN_PW,
+    )
+    .unwrap()
+    .with_bind_policy(policy)
+    .read_only("ldap://primary".into())
+    .with_failure_reporter(Arc::new(ToPrimary(primary.clone())));
+    let sync = |r: &Directory| {
+        let have = replica_store.head().unwrap();
+        for ev in primary_store.events_after(have, 100).unwrap() {
+            r.replicate(&ev).unwrap();
+        }
+    };
+    sync(&replica);
+    let c = Client::default();
+    // Two failures on the replica lock the account on the primary...
+    for _ in 0..2 {
+        assert_eq!(
+            replica.bind(&c, "uid=max,ou=people,dc=x", "wrong"),
+            Err(DirError::InvalidCredentials)
+        );
+    }
+    let locked = primary
+        .store()
+        .get("uid=max,ou=people,dc=x")
+        .unwrap()
+        .unwrap();
+    assert!(
+        locked.first(LOCKED_UNTIL).is_some(),
+        "primary wrote the lock"
+    );
+    // ...the lock replicates, and the replica refuses even the right password.
+    sync(&replica);
+    assert!(matches!(
+        replica.bind(&c, "uid=max,ou=people,dc=x", "max-password"),
+        Err(DirError::Throttled { .. })
+    ));
+    assert!(matches!(
+        primary.bind(&c, "uid=max,ou=people,dc=x", "max-password"),
+        Err(DirError::Throttled { .. })
+    ));
+    // The admin can unlock by removing the attribute.
+    primary
+        .modify(
+            &admin(),
+            "uid=max,ou=people,dc=x",
+            &[Modification::Delete(LOCKED_UNTIL.into(), vec![])],
+        )
+        .unwrap();
+    sync(&replica);
+    assert!(
+        replica
+            .bind(&c, "uid=max,ou=people,dc=x", "max-password")
+            .is_ok()
+    );
+}
+
+#[test]
+fn long_poll_wakes_on_a_new_event() {
+    let (_, d) = dir_with(|d| d);
+    let d = Arc::new(d);
+    let head = d.store().head().unwrap();
+    // Nothing new: returns after the timeout with the same head.
+    let t = std::time::Instant::now();
+    assert_eq!(
+        d.wait_for_events(head, std::time::Duration::from_millis(100))
+            .unwrap(),
+        head
+    );
+    assert!(t.elapsed() >= std::time::Duration::from_millis(90));
+    // A write from another thread wakes the waiter early.
+    let d2 = d.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        d2.add(&admin(), person("nia")).unwrap();
+    });
+    let t = std::time::Instant::now();
+    let new_head = d
+        .wait_for_events(head, std::time::Duration::from_secs(5))
+        .unwrap();
+    writer.join().unwrap();
+    assert!(new_head > head && t.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn referrals_point_a_subtree_at_another_server() {
+    let (_, d) = dir_with(|d| d);
+    let a = admin();
+    d.add(
+        &a,
+        Entry::new("ou=branch,dc=x")
+            .with("objectClass", &["referral", "extensibleObject"])
+            .with("ref", &["ldap://branch.example.org/ou=branch,dc=x"]),
+    )
+    .unwrap();
+    d.add(&a, person("hq")).unwrap();
+    // A subtree search returns local entries plus a continuation reference.
+    let (entries, refs) = d
+        .search_refs(&a, "dc=x", Scope::Sub, &all(), &[], None, false)
+        .unwrap();
+    assert_eq!(
+        refs,
+        vec!["ldap://branch.example.org/ou=branch,dc=x".to_string()]
+    );
+    assert!(
+        entries.iter().all(|e| !e.dn.contains("ou=branch")),
+        "the referral entry itself is not returned"
+    );
+    // Inside the referred subtree: a referral result.
+    assert_eq!(
+        d.search(&a, "uid=x,ou=branch,dc=x", Scope::Base, &all(), &[], None),
+        Err(DirError::Referral(
+            "ldap://branch.example.org/ou=branch,dc=x".into()
+        ))
+    );
+    assert!(matches!(
+        d.add(&a, person("x").with("ou", &["b"]))
+            .map(|_| ())
+            .and_then(|_| d.add(
+                &a,
+                Entry::new("uid=y,ou=branch,dc=x").with("objectClass", &["top"])
+            )),
+        Err(DirError::Referral(_))
+    ));
+    assert!(matches!(
+        d.rename(
+            &a,
+            "uid=hq,ou=people,dc=x",
+            "uid=hq",
+            true,
+            Some("ou=branch,dc=x")
+        ),
+        Err(DirError::Referral(_))
+    ));
+    // ManageDsaIT: the admin sees and edits the referral entry itself.
+    let (entries, refs) = d
+        .search_refs(
+            &a,
+            "ou=branch,dc=x",
+            Scope::Base,
+            &all(),
+            &["ref".into()],
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(refs.is_empty() && entries.len() == 1);
+    d.modify(
+        &a,
+        "ou=branch,dc=x",
+        &[Modification::Replace(
+            "ref".into(),
+            vec!["ldap://new.example.org/ou=branch,dc=x".into()],
+        )],
+    )
+    .unwrap();
+}
+
+#[test]
+fn consensus_applies_every_write_on_every_member() {
+    use std::sync::OnceLock;
+    // A toy "cluster": proposing applies the batch on both members, leader last.
+    struct Toy {
+        members: OnceLock<Vec<Arc<Directory>>>,
+        leader: bool,
+    }
+    impl Consensus for Toy {
+        fn writable(&self) -> Result<(), DirError> {
+            if self.leader {
+                Ok(())
+            } else {
+                Err(DirError::Referral("ldap://leader".into()))
+            }
+        }
+        fn propose(&self, batch: Vec<PendingEvent>) -> Result<Vec<DirectoryEvent>, DirError> {
+            let m = self.members.get().unwrap();
+            m[1].apply_committed(batch.clone())?;
+            m[0].apply_committed(batch)
+        }
+    }
+    let make = |toy: Arc<Toy>| {
+        let store = Arc::new(MemStore::default());
+        (
+            store.clone(),
+            Arc::new(
+                Directory::new(store, vec![], "dc=x", "cn=admin,dc=x", ADMIN_PW)
+                    .unwrap()
+                    .with_consensus(toy),
+            ),
+        )
+    };
+    let leader_toy = Arc::new(Toy {
+        members: OnceLock::new(),
+        leader: true,
+    });
+    let follower_toy = Arc::new(Toy {
+        members: OnceLock::new(),
+        leader: false,
+    });
+    let (ls, leader) = make(leader_toy.clone());
+    let (fs, follower) = make(follower_toy.clone());
+    leader_toy
+        .members
+        .set(vec![leader.clone(), follower.clone()])
+        .ok()
+        .unwrap();
+    follower_toy
+        .members
+        .set(vec![follower.clone(), leader.clone()])
+        .ok()
+        .unwrap();
+    leader.bootstrap(&["dc=x".into()]).unwrap();
+    leader.add(&admin(), person("ray")).unwrap();
+    assert_eq!(
+        ls.head().unwrap(),
+        fs.head().unwrap(),
+        "both members hold the same log"
+    );
+    assert_eq!(
+        ls.events_after(0, 100).unwrap(),
+        fs.events_after(0, 100).unwrap()
+    );
+    assert!(
+        follower
+            .bind(&Client::default(), "uid=ray,ou=people,dc=x", "ray-password")
+            .is_ok()
+    );
+    assert_eq!(
+        follower.add(&admin(), person("no")),
+        Err(DirError::Referral("ldap://leader".into()))
+    );
+}
+
+#[test]
+fn failed_logins_on_a_cluster_follower_lock_the_account_through_the_leader() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let policy = BindPolicy {
+        account_failures: 2,
+        account_lockout_ms: 60_000,
+        ip_failures: 0,
+        ip_lockout_ms: 0,
+        window_ms: 60_000,
+    };
+    // A toy two-member cluster: proposing applies the batch on both members.
+    struct Toy {
+        members: OnceLock<Vec<Arc<Directory>>>,
+        writable: Result<(), DirError>,
+    }
+    impl Consensus for Toy {
+        fn writable(&self) -> Result<(), DirError> {
+            self.writable.clone()
+        }
+        fn propose(&self, batch: Vec<PendingEvent>) -> Result<Vec<DirectoryEvent>, DirError> {
+            self.writable.clone()?;
+            let m = self.members.get().unwrap();
+            m[1].apply_committed(batch.clone())?;
+            m[0].apply_committed(batch)
+        }
+    }
+    struct ToLeader(OnceLock<Arc<Directory>>, AtomicUsize);
+    impl FailureReporter for ToLeader {
+        fn report_bind_failure(&self, dn: &str, ip: Option<std::net::IpAddr>) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0
+                .get()
+                .unwrap()
+                .record_remote_bind_failure(&Principal::Admin("cn=admin,dc=x".into()), dn, ip)
+                .unwrap();
+        }
+    }
+    let member = |w: Result<(), DirError>, reporter: Arc<ToLeader>| {
+        let toy = Arc::new(Toy {
+            members: OnceLock::new(),
+            writable: w,
+        });
+        let d = Arc::new(
+            Directory::new(
+                Arc::new(MemStore::default()),
+                vec![],
+                "dc=x",
+                "cn=admin,dc=x",
+                ADMIN_PW,
+            )
+            .unwrap()
+            .with_bind_policy(policy)
+            .with_consensus(toy.clone())
+            .with_failure_reporter(reporter),
+        );
+        (toy, d)
+    };
+    let reports = Arc::new(ToLeader(OnceLock::new(), AtomicUsize::new(0)));
+    let (lt, leader) = member(Ok(()), reports.clone());
+    let (ft, follower) = member(
+        Err(DirError::Referral("ldap://leader".into())),
+        reports.clone(),
+    );
+    reports.0.set(leader.clone()).ok().unwrap();
+    lt.members
+        .set(vec![leader.clone(), follower.clone()])
+        .ok()
+        .unwrap();
+    ft.members
+        .set(vec![follower.clone(), leader.clone()])
+        .ok()
+        .unwrap();
+    leader.bootstrap(&["dc=x".into()]).unwrap();
+    leader.add(&admin(), person("max")).unwrap();
+    let c = Client::default();
+    for _ in 0..2 {
+        assert_eq!(
+            follower.bind(&c, "uid=max,ou=people,dc=x", "wrong"),
+            Err(DirError::InvalidCredentials)
+        );
+    }
+    assert_eq!(
+        reports.1.load(Ordering::SeqCst),
+        2,
+        "the follower told the leader"
+    );
+    // The leader wrote the lock through consensus, so both members hold it.
+    for d in [&leader, &follower] {
+        assert!(matches!(
+            d.bind(&c, "uid=max,ou=people,dc=x", "max-password"),
+            Err(DirError::Throttled { .. })
+        ));
+    }
+
+    // A leader still catching up (Unavailable) counts locally and reports to nobody.
+    let quiet = Arc::new(ToLeader(OnceLock::new(), AtomicUsize::new(0)));
+    let (_, catching_up) = member(
+        Err(DirError::Unavailable("catching up".into())),
+        quiet.clone(),
+    );
+    for _ in 0..2 {
+        let _ = catching_up.bind(&c, "uid=nobody,ou=people,dc=x", "wrong");
+    }
+    assert_eq!(quiet.1.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        catching_up.bind(&c, "uid=nobody,ou=people,dc=x", "wrong"),
+        Err(DirError::Throttled { .. })
     ));
 }

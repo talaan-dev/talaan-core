@@ -14,6 +14,38 @@ pub const OPERATIONAL: &[&str] = &[
     "memberof",
 ];
 
+/// Attributes whose values are binary (RFC 4517, 4523, 2798). Stored base64-encoded and
+/// compared exactly; the LDAP adapter converts them to and from raw bytes.
+pub const BINARY: &[&str] = &[
+    "jpegphoto",
+    "photo",
+    "audio",
+    "usercertificate",
+    "cacertificate",
+    "certificaterevocationlist",
+    "authorityrevocationlist",
+    "crosscertificatepair",
+    "userpkcs12",
+    "usersmimecertificate",
+    "objectguid",
+    "objectsid",
+];
+
+/// True for binary attributes. Accepts transfer options such as `userCertificate;binary`.
+pub fn is_binary(name: &str) -> bool {
+    let base = name.split(';').next().unwrap_or(name).to_ascii_lowercase();
+    BINARY.contains(&base.as_str())
+}
+
+/// Compare two values of `attr`: binary values exactly, text values ignoring ASCII case.
+fn same(attr: &str, a: &str, b: &str) -> bool {
+    if is_binary(attr) {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
+    }
+}
+
 /// Never returned, never logged.
 pub const SECRET: &[&str] = &["userpassword"];
 
@@ -81,7 +113,7 @@ impl Entry {
 
     pub fn has_value(&self, name: &str, value: &str) -> bool {
         self.get(name)
-            .is_some_and(|vs| vs.iter().any(|v| v.eq_ignore_ascii_case(value)))
+            .is_some_and(|vs| vs.iter().any(|v| same(name, v, value)))
     }
 
     /// Apply one modification (RFC 4511 §4.6). Returns an error message on a rule violation.
@@ -90,7 +122,7 @@ impl Entry {
             Modification::Add(name, vals) => {
                 let mut cur = self.get(name).map(<[String]>::to_vec).unwrap_or_default();
                 for v in vals {
-                    if cur.iter().any(|c| c.eq_ignore_ascii_case(v)) {
+                    if cur.iter().any(|c| same(name, c, v)) {
                         return Err(format!("{name}: value already exists"));
                     }
                     cur.push(v.clone());
@@ -105,13 +137,13 @@ impl Entry {
                     self.set(name, vec![]);
                 } else {
                     for v in vals {
-                        if !cur.iter().any(|c| c.eq_ignore_ascii_case(v)) {
+                        if !cur.iter().any(|c| same(name, c, v)) {
                             return Err(format!("{name}: no such value"));
                         }
                     }
                     let left = cur
                         .into_iter()
-                        .filter(|c| !vals.iter().any(|v| c.eq_ignore_ascii_case(v)))
+                        .filter(|c| !vals.iter().any(|v| same(name, c, v)))
                         .collect();
                     self.set(name, left);
                 }
@@ -155,6 +187,20 @@ mod tests {
             e.apply(&Modification::Delete("mail".into(), vec![]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn binary_values_compare_exactly() {
+        assert!(is_binary("userCertificate;binary") && is_binary("jpegPhoto") && !is_binary("cn"));
+        let mut e = Entry::new("uid=a").with("jpegPhoto", &["QUJD"]);
+        e.apply(&Modification::Add("jpegPhoto".into(), vec!["qujd".into()]))
+            .unwrap();
+        assert_eq!(
+            e.get("jpegphoto").unwrap().len(),
+            2,
+            "base64 is case-sensitive"
+        );
+        assert!(e.has_value("jpegPhoto", "QUJD") && !e.has_value("jpegPhoto", "quJD"));
     }
 
     #[test]

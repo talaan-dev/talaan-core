@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - unreleased
+
+### Added
+- `Consensus` port (`writable`, `propose`) and `Directory::with_consensus` / `apply_committed`: a cluster layer
+  (talaan-raft) orders every write; `DirError::Unavailable` while there is no leader.
+- `FailureReporter` port and `with_failure_reporter`: replicas and cluster followers send failed logins to the
+  writer, which writes the account lock (`talaanLockedUntil`) into the log, so a lock applies on every server.
+  A leader still catching up counts locally only. `record_remote_bind_failure` (admin).
+- Schema rules (`domain::schema`, `with_schema`): required attributes of standard classes and the syntax of
+  well-known attributes; unknown classes stay open.
+- Binary attributes (`is_binary`, exact comparison) and `;binary` / `;option` handling in attribute names.
+- Referral entries (RFC 3296): `search_refs` returns continuation references; writes below a referral get
+  `Referral`; `manage_dsa_it` treats them as plain entries.
+- SASL EXTERNAL support: `bind_external`.
+- Historical `memberOf` in time travel; `wait_for_events` for long-poll replication.
+
+### Changed
+- `person` and other standard classes now require their attributes (turn off with `with_schema(false)`).
+
 ## [0.2.0] - 2026-11-29
 
 ### Changes

@@ -44,8 +44,9 @@ pub struct DirectoryEvent {
     pub from: Option<String>,
 }
 
-/// A change not yet in the log (the store assigns `seq`).
-#[derive(Debug, Clone)]
+/// A change not yet in the log (the store assigns `seq`). Serializable so a consensus layer
+/// can ship it to other members before it is committed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingEvent {
     pub at_ms: u64,
     pub actor: String,

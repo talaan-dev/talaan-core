@@ -5,10 +5,12 @@ pub mod application;
 pub mod domain;
 
 pub use application::directory::{
-    AS_OF_CONTROL_OID, AsOf, BindPolicy, Client, DirError, Directory, PAGED_RESULTS_OID,
-    PASSWORD_MODIFY_OID, Principal, STARTTLS_OID, WHOAMI_OID,
+    AS_OF_CONTROL_OID, AsOf, BindPolicy, Client, DirError, Directory, LOCKED_UNTIL,
+    PAGED_RESULTS_OID, PASSWORD_MODIFY_OID, Principal, STARTTLS_OID, WHOAMI_OID,
 };
-pub use application::ports::{EntryStore, EventSink, NoObserver, Observer, StoreError};
+pub use application::ports::{
+    Consensus, EntryStore, EventSink, FailureReporter, NoObserver, Observer, StoreError,
+};
 pub use domain::{
     acl::Rule as AclRule,
     dn::Scope,

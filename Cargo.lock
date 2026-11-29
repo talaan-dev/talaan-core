@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "base64",
@@ -369,3 +369,43 @@ checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
 ]
+
+[[patch.unused]]
+name = "talaan-store-redb"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan-ldap"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan-gateway"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan-scim"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan-replica"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan-metrics"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan-api"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan-otel"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "talaan-webhook"
+version = "0.3.0"

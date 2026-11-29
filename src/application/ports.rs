@@ -1,5 +1,6 @@
 //! What the application needs from the outside world.
 
+use crate::application::directory::DirError;
 use crate::domain::{
     dn::Scope,
     entry::Entry,
@@ -90,3 +91,21 @@ pub trait Observer: Send + Sync {
 /// An observer that records nothing, for builds without metrics.
 pub struct NoObserver;
 impl Observer for NoObserver {}
+
+/// Where a read replica sends failed logins, so that lockouts apply across the cluster.
+/// Implementations must not block (send in the background).
+pub trait FailureReporter: Send + Sync {
+    fn report_bind_failure(&self, dn: &str, ip: Option<std::net::IpAddr>);
+}
+
+/// Agreement among several writable servers (e.g. Raft). When set, `Directory` asks it before
+/// every write and hands it every batch instead of committing locally; the consensus layer
+/// then calls `Directory::apply_committed` on every member once the batch is agreed.
+pub trait Consensus: Send + Sync {
+    /// Cheap check before validation: `Ok`, `Err(Referral(leader_ldap_url))`, or
+    /// `Err(Unavailable)` while there is no leader.
+    fn writable(&self) -> Result<(), DirError>;
+    /// Agree on `batch`, block until it is applied on this member, and return the events as
+    /// applied. Called with the directory's write lock held, on a blocking thread, never empty.
+    fn propose(&self, batch: Vec<PendingEvent>) -> Result<Vec<DirectoryEvent>, DirError>;
+}
