@@ -85,7 +85,6 @@ const PHONE_MATCH: &str = "telephoneNumberMatch";
 const UUID_MATCH: &str = "uuidMatch";
 const NUMERIC_MATCH: &str = "numericStringMatch";
 const BIT_MATCH: &str = "bitStringMatch";
-const CASE_EXACT_IA5: &str = "caseExactIA5Match";
 
 const MATCHING_RULES: &[(&str, &str, &str)] = &[
     ("2.5.13.2", CASE_IGNORE, DIR_STRING),
@@ -100,7 +99,6 @@ const MATCHING_RULES: &[(&str, &str, &str)] = &[
     ("1.3.6.1.1.16.2", UUID_MATCH, UUID),
     ("2.5.13.8", NUMERIC_MATCH, NUMERIC),
     ("2.5.13.16", BIT_MATCH, BIT_STRING),
-    ("1.3.6.1.4.1.1466.109.114.1", CASE_EXACT_IA5, IA5),
 ];
 
 /// An attribute type. `oper`: server-maintained (USAGE directoryOperation, NO-USER-MODIFICATION).
@@ -293,8 +291,14 @@ pub const ATTRIBUTE_TYPES: &[At] = &[
         DIR_STRING,
         CASE_IGNORE,
     ),
-    // RFC 2307 (NIS) attributes not defined elsewhere here.
-    at("1.3.6.1.1.1.1.13", "memberNisNetgroup", IA5, CASE_EXACT_IA5),
+    // RFC 2307 (NIS) attributes not defined elsewhere here. RFC 2307 gives some of them
+    // caseExactIA5Match; Talaan compares strings case-insensitively, so it advertises that.
+    at(
+        "1.3.6.1.1.1.1.13",
+        "memberNisNetgroup",
+        IA5,
+        CASE_IGNORE_IA5,
+    ),
     plain("1.3.6.1.1.1.1.14", "nisNetgroupTriple", NIS_TRIPLE),
     one(at(
         "1.3.6.1.1.1.1.15",
@@ -335,9 +339,9 @@ pub const ATTRIBUTE_TYPES: &[At] = &[
     )),
     at("1.3.6.1.1.1.1.22", "macAddress", IA5, CASE_IGNORE_IA5),
     plain("1.3.6.1.1.1.1.23", "bootParameter", BOOT_PARAMETER),
-    at("1.3.6.1.1.1.1.24", "bootFile", IA5, CASE_EXACT_IA5),
+    at("1.3.6.1.1.1.1.24", "bootFile", IA5, CASE_IGNORE_IA5),
     at("1.3.6.1.1.1.1.26", "nisMapName", DIR_STRING, CASE_IGNORE),
-    one(at("1.3.6.1.1.1.1.27", "nisMapEntry", IA5, CASE_EXACT_IA5)),
+    one(at("1.3.6.1.1.1.1.27", "nisMapEntry", IA5, CASE_IGNORE_IA5)),
     // Asked for by the clients we test against (389-DS-style lock flag, SSSD's access filter).
     one(at(
         "2.16.840.1.113730.3.1.610",
@@ -349,7 +353,7 @@ pub const ATTRIBUTE_TYPES: &[At] = &[
         "1.3.6.1.4.1.5322.17.2.1",
         "authorizedService",
         IA5,
-        CASE_EXACT_IA5,
+        CASE_IGNORE_IA5,
     ),
     at("2.5.4.41", "name", DIR_STRING, CASE_IGNORE),
     at("2.5.4.42", "givenName", DIR_STRING, CASE_IGNORE),
