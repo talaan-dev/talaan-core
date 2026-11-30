@@ -118,7 +118,7 @@ pub struct Acl {
 }
 
 /// What a requester may see of one entry.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Visible {
     Nothing,
     All,
@@ -190,9 +190,20 @@ impl Acl {
         target: &str,
         is_member: &dyn Fn(&str, &str) -> bool,
     ) -> Visible {
+        self.granted(who, Right::Read, target, is_member)
+    }
+
+    /// Which attributes of `target` `who` may exercise `right` on.
+    pub fn granted(
+        &self,
+        who: &Requester,
+        right: Right,
+        target: &str,
+        is_member: &dyn Fn(&str, &str) -> bool,
+    ) -> Visible {
         let mut only: Vec<String> = Vec::new();
         for r in &self.rules {
-            if !r.rights.contains(&Right::Read) || !Self::applies(r, who, target, is_member) {
+            if !r.rights.contains(&right) || !Self::applies(r, who, target, is_member) {
                 continue;
             }
             match &r.attributes {

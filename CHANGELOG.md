@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `Directory::rights(who, dn)`: what a requester may do with one entry, as the access rules say: the attributes it
+  may read and write (`Visible`, names lowercased) and whether it may add below it or delete it (the admin: all). For
+  a UI that hides controls it can't use; every request is still checked. `Acl::granted(who, right, target)` generalises
+  `Acl::visible`.
+- `Directory::timeline(who)`: the oldest and newest log positions a reader can travel between, with their times, for
+  a time scrubber. `EntryStore::first_seq()` (a default for every store; a compacting store returns where its
+  history is whole).
+- `Rights`, `Timeline`, `LogPoint` and `Visible` are exported; `Visible` is `Eq`.
+- Tested: a search on `manager` as of a past time returns the reports of that time (org trees in the 0.6.0 web UI).
+
 ## [0.4.4] - 2026-12-01
 
 ### Security

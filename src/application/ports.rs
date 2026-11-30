@@ -41,6 +41,11 @@ pub trait EntryStore: Send + Sync {
     fn head(&self) -> Result<u64, StoreError>;
     /// Events with `seq > after`, oldest first, at most `limit`.
     fn events_after(&self, after: u64, limit: usize) -> Result<Vec<DirectoryEvent>, StoreError>;
+    /// The oldest position the directory can be read as of (time travel). The default is the
+    /// oldest event kept; a store that compacts should return where its history is whole.
+    fn first_seq(&self) -> Result<u64, StoreError> {
+        Ok(self.events_after(0, 1)?.first().map_or(0, |e| e.seq))
+    }
     /// Highest `seq` committed at or before `at_ms`, 0 if none.
     fn seq_at_time(&self, at_ms: u64) -> Result<u64, StoreError>;
     /// Like `candidates`, against the directory as it was right after event `seq`: may return

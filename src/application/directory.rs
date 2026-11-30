@@ -242,6 +242,33 @@ impl SearchLimits {
     }
 }
 
+/// What a requester may do with one entry (see [`Directory::rights`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rights {
+    /// Attributes it may read (names lowercased: attribute names are case-insensitive).
+    pub read: Visible,
+    /// Attributes it may change.
+    pub write: Visible,
+    /// May create entries below it.
+    pub add: bool,
+    /// May delete or rename it.
+    pub delete: bool,
+}
+
+/// A position in the log and its time (Unix ms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogPoint {
+    pub seq: u64,
+    pub at_ms: u64,
+}
+
+/// See [`Directory::timeline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeline {
+    pub first: LogPoint,
+    pub head: LogPoint,
+}
+
 /// How a bounded search ended (see [`Directory::search_bounded`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchEnd {
@@ -1171,6 +1198,57 @@ impl Directory {
         Ok(match as_of {
             AsOf::Seq(s) => s.min(self.store.head()?),
             AsOf::TimeMs(t) => self.store.seq_at_time(t)?,
+        })
+    }
+
+    /// What `who` may do with the entry at `target`, as the access rules say (the admin: all).
+    /// For a UI that hides what it can't do; the server still checks every request. Server-kept
+    /// attributes are never writable, and `userPassword` changes only through Password Modify.
+    pub fn rights(&self, who: &Principal, target: &str) -> Result<Rights, DirError> {
+        let norm = dn::normalize(target)?;
+        if matches!(who, Principal::Admin(_)) {
+            return Ok(Rights {
+                read: Visible::All,
+                write: Visible::All,
+                add: true,
+                delete: true,
+            });
+        }
+        let r = Self::requester(who);
+        let member = |g: &str, u: &str| self.is_member(g, u);
+        Ok(Rights {
+            read: self.acl.granted(&r, Right::Read, &norm, &member),
+            write: self.acl.granted(&r, Right::Write, &norm, &member),
+            add: self.allows(who, Right::Add, &norm, None),
+            delete: self.allows(who, Right::Delete, &norm, None),
+        })
+    }
+
+    /// The span of the log a reader can travel in: the oldest position the directory can be read
+    /// as of, and the newest, each with its time (for a time scrubber). Times are those of the
+    /// first events at or after each position; 0 when the log is empty.
+    pub fn timeline(&self, who: &Principal) -> Result<Timeline, DirError> {
+        if *who == Principal::Anonymous && !self.acl.anonymous_may_read() {
+            return Err(DirError::InsufficientAccess);
+        }
+        let head = self.store.head()?;
+        let first = self.store.first_seq()?.min(head);
+        let at = |seq: u64| -> Result<u64, DirError> {
+            Ok(self
+                .store
+                .events_after(seq.saturating_sub(1), 1)?
+                .first()
+                .map_or(0, |e| e.at_ms))
+        };
+        Ok(Timeline {
+            first: LogPoint {
+                seq: first,
+                at_ms: if first == 0 { 0 } else { at(first)? },
+            },
+            head: LogPoint {
+                seq: head,
+                at_ms: if head == 0 { 0 } else { at(head)? },
+            },
         })
     }
 

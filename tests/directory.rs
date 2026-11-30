@@ -2089,3 +2089,109 @@ fn admin_epoch_is_stable_and_follows_the_password() {
     assert_eq!(a.admin_epoch().len(), 64);
     assert!(!a.admin_epoch().contains(ADMIN_PW));
 }
+
+#[test]
+fn rights_say_what_a_user_may_do_with_an_entry() {
+    let rules = vec![
+        AclRule::new(
+            "ou=people,dc=x",
+            "dn:uid=hr,ou=people,dc=x",
+            &["write", "add", "delete"],
+            Some(&["title", "manager"]),
+        )
+        .unwrap(),
+    ];
+    let (_, d) = dir_with(|d| d.with_acl(rules, true));
+    let a = admin();
+    let c = Client::default();
+    for u in ["ann", "hr"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    let ann = d
+        .bind(&c, "uid=ann,ou=people,dc=x", "ann-password")
+        .unwrap();
+    let hr = d.bind(&c, "uid=hr,ou=people,dc=x", "hr-password").unwrap();
+    // A user, by the built-in rules: read everything; write only their own password.
+    let own = d.rights(&ann, "uid=ann,ou=people,dc=x").unwrap();
+    assert_eq!(own.read, Visible::All);
+    // Attribute names come lowercased (they are case-insensitive).
+    assert_eq!(own.write, Visible::Only(vec!["userpassword".into()]));
+    assert!(!own.add && !own.delete);
+    let other = d.rights(&ann, "uid=hr,ou=people,dc=x").unwrap();
+    assert_eq!(other.write, Visible::Nothing);
+    // A delegated user: the attributes its rule names. Add/delete need a rule without an
+    // attribute list (entry-level), so this one grants neither.
+    let r = d.rights(&hr, "uid=ann,ou=people,dc=x").unwrap();
+    assert_eq!(
+        r.write,
+        Visible::Only(vec!["title".into(), "manager".into()])
+    );
+    assert!(!r.add && !r.delete);
+    // The admin: everything.
+    let all = d.rights(&a, "uid=ann,ou=people,dc=x").unwrap();
+    assert_eq!((all.write, all.add, all.delete), (Visible::All, true, true));
+}
+
+#[test]
+fn the_timeline_spans_the_log() {
+    let (_, d) = dir_with(|d| d);
+    let a = admin();
+    let t0 = d.timeline(&a).unwrap();
+    assert!(t0.first.seq >= 1 && t0.first.seq <= t0.head.seq, "{t0:?}");
+    d.add(&a, person("tl")).unwrap();
+    let t1 = d.timeline(&a).unwrap();
+    assert_eq!(t1.first, t0.first, "the oldest point doesn't move");
+    assert_eq!(t1.head.seq, t0.head.seq + 1);
+    assert!(t1.head.at_ms >= t1.first.at_ms && t1.first.at_ms > 0);
+    assert_eq!(
+        d.timeline(&Principal::Anonymous),
+        Err(DirError::InsufficientAccess)
+    );
+}
+
+#[test]
+fn reports_by_manager_can_be_searched_as_of_a_past_time() {
+    let (_, d) = dir_with(|d| d);
+    let a = admin();
+    for u in ["alice", "carol"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    d.add(
+        &a,
+        person("bob").with("manager", &["uid=alice,ou=people,dc=x"]),
+    )
+    .unwrap();
+    let then = d.timeline(&a).unwrap().head.seq;
+    d.modify(
+        &a,
+        "uid=bob,ou=people,dc=x",
+        &[Modification::Replace(
+            "manager".into(),
+            vec!["uid=carol,ou=people,dc=x".into()],
+        )],
+    )
+    .unwrap();
+    let reports = |boss: &str, as_of| {
+        d.search(
+            &a,
+            "ou=people,dc=x",
+            Scope::One,
+            &Filter::Equal("manager".into(), format!("uid={boss},ou=people,dc=x")),
+            &["uid".into()],
+            as_of,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|e| e.dn)
+        .collect::<Vec<_>>()
+    };
+    let bob = vec!["uid=bob,ou=people,dc=x".to_string()];
+    assert_eq!(
+        reports("alice", Some(AsOf::Seq(then))),
+        bob,
+        "alice's team then"
+    );
+    assert!(reports("alice", None).is_empty(), "and not now");
+    assert_eq!(reports("carol", None), bob);
+    assert!(reports("carol", Some(AsOf::Seq(then))).is_empty());
+}
