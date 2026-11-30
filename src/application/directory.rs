@@ -498,11 +498,25 @@ impl Directory {
         let Err(DirError::Referral(_)) = self.ensure_writable() else {
             return Ok(None);
         };
-        let (res, seq) = f.forward(who, op())?;
+        let (res, seq) = match f.forward(who, op()) {
+            Ok(r) => r,
+            Err(e) => {
+                self.observer.forwarded_write(match e {
+                    DirError::Unavailable(_) => "unavailable",
+                    _ => "refused",
+                });
+                return Err(e);
+            }
+        };
+        // The write is committed on the leader: success either way. Waiting lets a client that
+        // reads back here see it; if this member lags more than 2 s, that read may be stale.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while self.store.head().unwrap_or(0) < seq && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        let caught_up = self.store.head().unwrap_or(0) >= seq;
+        self.observer
+            .forwarded_write(if caught_up { "ok" } else { "stale" });
         Ok(Some(res))
     }
 
