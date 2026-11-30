@@ -1092,6 +1092,9 @@ impl Directory {
                     .any(|a| a.eq_ignore_ascii_case(name) || a == "+")
         };
         let want_member_of = want("memberOf");
+        // Whether the requester may see each group, asked once per group per search.
+        let mut group_seen: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
         let want_subs = want("hasSubordinates") || want("numSubordinates");
         let (want_dn, want_soc, want_ssse) = (
             want("entryDN"),
@@ -1108,7 +1111,7 @@ impl Directory {
                 // Filters see only what the requester may read, so they cannot probe hidden values.
                 let mut e = self.readable(who, &d, e)?;
                 if want_member_of {
-                    self.add_member_of(&mut e, &d, at_seq);
+                    self.add_member_of(who, &mut e, &d, at_seq, &mut group_seen);
                 }
                 if want_subs {
                     // Count only children the requester may see, or hidden entries would show.
@@ -1143,8 +1146,31 @@ impl Directory {
     /// Fill the computed `memberOf`: every group whose `member` or `uniqueMember` is `norm`
     /// (and, with nested groups on, every group that contains one of those), now or (with `at`)
     /// as the groups were right after event `at`.
-    fn add_member_of(&self, e: &mut Entry, norm: &str, at: Option<u64>) {
-        let groups = self.groups_at(&e.dn.clone(), norm, at, self.nested_groups);
+    /// Only groups `who` may read are listed, so `memberOf` (and filters on it) cannot reveal
+    /// hidden groups. Access rules still use real membership (`is_member`).
+    fn add_member_of(
+        &self,
+        who: &Principal,
+        e: &mut Entry,
+        norm: &str,
+        at: Option<u64>,
+        seen: &mut std::collections::HashMap<String, bool>,
+    ) {
+        let mut groups = self.groups_at(&e.dn.clone(), norm, at, self.nested_groups);
+        if !matches!(who, Principal::Admin(_)) {
+            groups.retain(|g| {
+                let Ok(gn) = dn::normalize(g) else {
+                    return false;
+                };
+                *seen.entry(gn).or_insert_with_key(|gn| {
+                    !matches!(
+                        self.acl
+                            .visible(&Self::requester(who), gn, &|g, u| self.is_member(g, u)),
+                        Visible::Nothing
+                    )
+                })
+            });
+        }
         e.set("memberOf", groups);
     }
 
