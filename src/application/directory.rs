@@ -1573,8 +1573,10 @@ impl Directory {
                 if !dn::in_scope(&d, &base, scope) {
                     return None;
                 }
-                // Filters see only what the requester may read, so they cannot probe hidden values.
-                let mut e = self.readable(who, &d, e)?;
+                // Filters see only what the requester may read, so they cannot probe hidden values:
+                // not attributes the rules hide, and never secrets (`userPassword` and its options),
+                // which nobody reads back. Otherwise a substring filter walks out a hash.
+                let mut e = self.readable(who, &d, e)?.redacted();
                 if want_member_of {
                     self.add_member_of(who, &mut e, &d, at_seq, &mut group_seen);
                 }
@@ -1729,7 +1731,7 @@ impl Directory {
         attr: &str,
         value: &str,
     ) -> Result<bool, DirError> {
-        if attr.eq_ignore_ascii_case("userpassword") {
+        if crate::domain::entry::is_secret(attr) {
             return Err(DirError::InsufficientAccess);
         }
         let norm = dn::normalize(target)?;

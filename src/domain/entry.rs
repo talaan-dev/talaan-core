@@ -60,6 +60,12 @@ fn same(attr: &str, a: &str, b: &str) -> bool {
 /// Never returned, never logged.
 pub const SECRET: &[&str] = &["userpassword"];
 
+/// Whether `name` is a secret attribute, whatever its `;options` (`userPassword;x` is one).
+pub fn is_secret(name: &str) -> bool {
+    let base = name.split(';').next().unwrap_or_default().trim();
+    SECRET.iter().any(|s| base.eq_ignore_ascii_case(s))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attribute {
     /// Name as first written, for display.
@@ -168,10 +174,7 @@ impl Entry {
     /// any `;option`, so a `userPassword;x` stored by 0.4.6 or earlier stays hidden too.
     pub fn redacted(&self) -> Entry {
         let mut e = self.clone();
-        e.attrs.retain(|k, _| {
-            let base = k.split(';').next().unwrap_or_default().trim();
-            !SECRET.iter().any(|s| base.eq_ignore_ascii_case(s))
-        });
+        e.attrs.retain(|k, _| !is_secret(k));
         e
     }
 }

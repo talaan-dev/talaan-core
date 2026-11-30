@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Security
+- **Search filters could read password hashes** (GHSA-g898-9h32-wpw2, High; found by Patrick). Filters were matched
+  before secrets were removed, so any logged-in user could tell whether a filter on `userPassword` matched: a
+  substring filter such as `(&(uid=alice)(userPassword={ARGON2}$argon2id$…a*))`, one character at a time, read out
+  every user's stored hash for offline cracking (fast for hashes imported from other directories), and
+  `(userPassword;x=…)` read a value stored with an option in plain text. Filters now see only what the reader can
+  read back: never `userPassword` (with any option), for anyone, the admin included, and no attribute the access
+  rules hide. A filter on them matches no entry, now and as of any past time (`asOf`), on every path that searches
+  (LDAP, `/api/v1/search`, the web UI, MCP). `compare()` refuses `userPassword` whatever its options (it was the
+  exact name only). Affected since talaan-core 0.1.0.
 - Attribute options on `userPassword`, the lockout attributes and server-kept attributes (`userPassword;x`,
   `talaanLockedUntil;x`, `modifiersName;x`) are refused on modify, add and rename, for everyone. A user with a
   write-everything rule could store `userPassword;x`: it skipped hashing and redaction, so its value came back to
