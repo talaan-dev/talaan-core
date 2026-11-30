@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-01
+
 ### Added
 - `Directory::rights(who, dn)`: what a requester may do with one entry, from the same checks the server runs for each
   request, so it never reports more than the server allows: `read` (`Visible`), `write` (`Writable`: what a modify
@@ -19,6 +21,9 @@ All notable changes to this project are documented here. The format follows
   history is whole).
 - `Rights`, `Writable`, `Timeline`, `LogPoint` and `Visible` are exported; `Visible` is `Eq`.
 - Tested: a search on `manager` as of a past time returns the reports of that time (org trees in the 0.6.0 web UI).
+
+### Changed
+- crates.io metadata: `homepage` (the new site) and `categories`.
 
 ### Security
 - `history()` of your own entry hides the attributes the access rules hide from you, as search does (found by

@@ -1,13 +1,15 @@
 [package]
 name = "talaan-core"
 description = "Talaan's directory model and use cases: no I/O, no protocols"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
 repository = "https://github.com/talaan-dev/talaan-core"
+homepage = "https://talaan-dev.github.io/"
 readme = "README.md"
 keywords = ["ldap", "directory", "talaan"]
+categories = ["network-programming", "authentication"]
 
 [dependencies]
 argon2 = "0.6.0"
