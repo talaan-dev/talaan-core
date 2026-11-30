@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.4.4] - Unreleased
+## [0.4.4] - 2026-12-01
 
 ### Security
 - **Your own password needs the current one, on every path** (found by Franco and Louie; one policy, per Kyle): a
