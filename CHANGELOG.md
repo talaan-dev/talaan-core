@@ -6,14 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-01
+
 ### Added
 - `Directory::with_admin_only_account_state(bool)`: whether only the configured admin (and the API token) may set or
   clear the lockout and disable attributes (`talaanLockedUntil`, `pwdAccountLockedTime`, so also SCIM `active`).
   **On by default**, as in 0.4.6: embedders keep admin-only unless they turn it off. Off, the access rules decide on
-  modify, add and rename, and `rights()` reports it the same way, as up to 0.4.5, so a delegated helpdesk may
-  unlock and disable. talaan 0.5.2 turns it off by default (`[access] admin_only_account_state`), so a patch release
-  doesn't stop helpdesks from disabling leavers; talaan 0.6.0 turns it on. Attribute options on these attributes stay
-  refused either way.
+  modify, add and rename, and `rights()` reports it the same way, as up to 0.4.5, so a delegated helpdesk may unlock
+  and disable. talaan 0.5.2 turns it off by default (`[access] admin_only_account_state`), so a patch release
+  doesn't stop helpdesks from disabling leavers; talaan 0.6.0 turns it on. Attribute options on these attributes
+  stay refused either way, and the server still locks accounts after failed logins either way.
 
 ## [0.4.7] - 2026-12-01
 
