@@ -26,3 +26,6 @@ uuid = { version = "1.29.3", features = ["v4"] }
 # Verify password hashes from other directories (OpenLDAP, 389-DS, FreeIPA) so migrated users keep
 # their passwords; each is replaced by Argon2id at the next successful login.
 legacy-hashes = ["dep:sha1", "dep:sha2", "dep:pbkdf2", "dep:sha-crypt", "dep:bcrypt"]
+
+[dev-dependencies]
+serde_json = "1.0.154"
