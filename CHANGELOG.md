@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- Attribute options on `userPassword`, the lockout attributes and server-kept attributes (`userPassword;x`,
+  `talaanLockedUntil;x`, `modifiersName;x`) are refused on modify, add and rename, for everyone. A user with a
+  write-everything rule could store `userPassword;x`: it skipped hashing and redaction, so its value came back to
+  every reader and in the change feed and backups (logins were unaffected: they read `userPassword` itself). Options
+  on other attributes (`description;lang-en`, `;binary`) still work (found by Patrick).
+
 ## [0.4.6] - 2026-12-01
 
 ### Added

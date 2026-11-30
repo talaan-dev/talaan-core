@@ -2498,3 +2498,76 @@ fn only_the_admin_changes_lockout_whatever_the_rules_say() {
     // The admin's rights still include them.
     assert!(d.rights(&a, ann).unwrap().write.allows("talaanLockedUntil"));
 }
+
+#[test]
+fn attribute_options_never_reach_passwords_lockout_or_server_kept_attributes() {
+    // `userPassword;x` would skip hashing and redaction; `talaanLockedUntil;x` the admin-only rule.
+    let rules = vec![
+        AclRule::new(
+            "",
+            "dn:uid=mia,ou=people,dc=x",
+            &["read", "write", "add", "delete"],
+            None,
+        )
+        .unwrap(),
+    ];
+    let (store, d) = dir_with(|d| d.with_acl(rules, true));
+    let a = admin();
+    let c = Client::default();
+    for u in ["mia", "ann"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    let mia = d
+        .bind(&c, "uid=mia,ou=people,dc=x", "mia-password")
+        .unwrap();
+    let ann = "uid=ann,ou=people,dc=x";
+    for who in [&mia, &a] {
+        for attr in [
+            "userPassword;x",
+            "USERPASSWORD;binary",
+            "talaanLockedUntil;x",
+            "pwdAccountLockedTime;y",
+            "modifiersName;z",
+        ] {
+            assert!(
+                matches!(
+                    d.modify(
+                        who,
+                        ann,
+                        &[Modification::Replace(
+                            attr.into(),
+                            vec!["20991231235959Z".into()]
+                        )]
+                    ),
+                    Err(DirError::Unwilling(_))
+                ),
+                "{who:?} {attr}"
+            );
+        }
+        assert!(matches!(
+            d.add(who, person("bob").with("userPassword;x", &["plain"])),
+            Err(DirError::Unwilling(_))
+        ));
+        assert!(matches!(
+            d.rename(who, ann, "userPassword;x=plain", false, None),
+            Err(DirError::Unwilling(_))
+        ));
+    }
+    // Options on other attributes still work (e.g. language tags, ;binary).
+    d.modify(
+        &mia,
+        ann,
+        &[Modification::Replace(
+            "description;lang-en".into(),
+            vec!["hi".into()],
+        )],
+    )
+    .unwrap();
+    let e = store.get(ann).unwrap().unwrap();
+    assert!(
+        e.attrs
+            .keys()
+            .all(|k| !k.contains("userpassword;") && !k.contains("lockeduntil;"))
+    );
+    assert!(!format!("{:?}", d.events_after(&a, 0, 1000).unwrap()).contains("plain"));
+}
