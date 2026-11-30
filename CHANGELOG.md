@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-01
+
 ### Security
 - **Search filters could read password hashes** (GHSA-g898-9h32-wpw2, High; found by Patrick). Filters were matched
   before secrets were removed, so any logged-in user could tell whether a filter on `userPassword` matched: a
