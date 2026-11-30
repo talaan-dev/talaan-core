@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] (0.4.2)
+## [0.4.2] - 2026-11-30
 
 ### Fixed
 - `cn=Subschema` now defines every attribute type of RFC 4519, RFC 4524 (COSINE) and RFC 2307 (NIS), plus
