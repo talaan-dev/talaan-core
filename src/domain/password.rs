@@ -135,6 +135,20 @@ pub fn hash(plain: &str) -> String {
     format!("{PREFIX}{phc}")
 }
 
+/// A fingerprint of `plain` that is the same on every process and member (fixed salt) and
+/// changes only when `plain` does: Argon2id with the default cost, so it is as slow to guess
+/// from as a stored hash. For logins that must end when a password changes (the web UI's
+/// admin session); never shown or sent anywhere.
+pub fn epoch(plain: &str) -> String {
+    let mut out = [0u8; 32];
+    gate().run(|| {
+        Argon2::default()
+            .hash_password_into(plain.as_bytes(), b"talaan-epoch-v1", &mut out)
+            .expect("argon2 with default params and a 15-byte salt cannot fail")
+    });
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Constant-time check against a stored value. Unknown schemes never verify.
 pub fn verify(plain: &str, stored: &str) -> bool {
     let Some(phc) = stored.strip_prefix(PREFIX) else {

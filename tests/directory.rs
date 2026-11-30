@@ -1630,3 +1630,59 @@ fn plain_follower_referral(
     .with_consensus(toy.clone());
     d.add(&admin(), person("nope"))
 }
+
+#[test]
+fn vendor_version_is_the_servers_when_given() {
+    let (_, d) = dir_with(|d| d);
+    assert_eq!(
+        d.root_dse().get("vendorVersion"),
+        Some(&[env!("CARGO_PKG_VERSION").to_string()][..]),
+        "default: this crate's version"
+    );
+    let (_, d) = dir_with(|d| d.with_vendor_version("9.8.7"));
+    assert_eq!(
+        d.root_dse().get("vendorVersion"),
+        Some(&["9.8.7".to_string()][..]),
+        "replaced, not added to"
+    );
+}
+
+#[test]
+fn admin_epoch_is_stable_and_follows_the_password() {
+    let a = Directory::new(
+        Arc::new(MemStore::default()),
+        vec![],
+        "dc=x",
+        "cn=admin,dc=x",
+        ADMIN_PW,
+    )
+    .unwrap();
+    let b = Directory::new(
+        Arc::new(MemStore::default()),
+        vec![],
+        "dc=x",
+        "cn=admin,dc=x",
+        ADMIN_PW,
+    )
+    .unwrap();
+    let c = Directory::new(
+        Arc::new(MemStore::default()),
+        vec![],
+        "dc=x",
+        "cn=admin,dc=x",
+        "another-admin-pw",
+    )
+    .unwrap();
+    assert_eq!(
+        a.admin_epoch(),
+        b.admin_epoch(),
+        "same on every member and restart"
+    );
+    assert_ne!(
+        a.admin_epoch(),
+        c.admin_epoch(),
+        "changes with the password"
+    );
+    assert_eq!(a.admin_epoch().len(), 64);
+    assert!(!a.admin_epoch().contains(ADMIN_PW));
+}

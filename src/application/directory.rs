@@ -165,6 +165,10 @@ pub struct Directory {
     suffixes: Vec<String>,
     admin_dn: String,
     admin_hash: String,
+    /// See [`Directory::admin_epoch`].
+    admin_epoch: String,
+    /// The root DSE's `vendorVersion` (see [`Directory::with_vendor_version`]).
+    vendor_version: String,
     /// Bearer token for HTTP adapters; `None` allows only Basic logins.
     api_token: Option<String>,
     acl: Acl,
@@ -324,6 +328,8 @@ impl Directory {
             suffixes: vec![dn::normalize(suffix)?],
             admin_dn: dn::normalize(admin_dn)?,
             admin_hash: password::hash(admin_password),
+            admin_epoch: password::epoch(admin_password),
+            vendor_version: env!("CARGO_PKG_VERSION").to_string(),
             api_token: None,
             acl: Acl {
                 rules: Acl::defaults(),
@@ -432,6 +438,20 @@ impl Directory {
     }
 
     /// Extra root DSE attributes the adapters provide (SASL mechanisms, extensions).
+    /// The server's version for the root DSE's `vendorVersion` (default: this crate's version,
+    /// which is not the server's). A server passes its own, e.g. `env!("CARGO_PKG_VERSION")`.
+    pub fn with_vendor_version(mut self, version: impl Into<String>) -> Self {
+        self.vendor_version = version.into();
+        self
+    }
+
+    /// A fingerprint of the configured admin password: the same on every member and restart,
+    /// different once the password changes. Lets the web UI end admin logins after a change.
+    /// Not secret-free: use it only as key material inside a MAC, never show it.
+    pub fn admin_epoch(&self) -> &str {
+        &self.admin_epoch
+    }
+
     pub fn with_root_dse(mut self, extras: Vec<(String, Vec<String>)>) -> Self {
         self.root_dse_extras = extras;
         self
@@ -1024,7 +1044,7 @@ impl Directory {
             .with("supportedControl", &[AS_OF_CONTROL_OID, PAGED_RESULTS_OID])
             .with("supportedExtension", &[WHOAMI_OID, PASSWORD_MODIFY_OID])
             .with("vendorName", &["Talaan"])
-            .with("vendorVersion", &[env!("CARGO_PKG_VERSION")])
+            .with("vendorVersion", &[self.vendor_version.as_str()])
             .with("subschemaSubentry", &[subschema::SUBSCHEMA_DN]);
         e.set("namingContexts", self.suffixes.clone());
         for (k, v) in &self.root_dse_extras {
