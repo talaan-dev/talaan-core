@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.4] - Unreleased
+
+### Added
+- `Directory::with_vendor_version(..)`: the server sets the root DSE's `vendorVersion` to its own version. It used to
+  be this crate's version (0.4.3 on Talaan 0.5.0). The default is unchanged, so existing callers behave as before.
+- `Directory::admin_epoch()`: a fingerprint of the configured admin password (Argon2id, fixed salt). It is the same
+  on every member and after a restart, and changes when the password does. talaan-web uses it to end admin logins
+  after an admin password change. Use it only as key material inside a MAC, never show it.
+- `password::epoch(..)`, the function behind it.
+
 ## [0.4.3] - 2026-11-30
 
 ### Added
