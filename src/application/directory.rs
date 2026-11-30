@@ -501,7 +501,10 @@ impl Directory {
         let (res, seq) = match f.forward(who, op()) {
             Ok(r) => r,
             Err(e) => {
-                self.observer.forwarded_write("error");
+                self.observer.forwarded_write(match e {
+                    DirError::Unavailable(_) => "unavailable",
+                    _ => "refused",
+                });
                 return Err(e);
             }
         };

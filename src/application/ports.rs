@@ -88,7 +88,8 @@ pub trait Observer: Send + Sync {
     fn replication(&self, _applied_seq: u64, _lag: Option<u64>, _ok: bool) {}
     /// A write a cluster follower forwarded to the leader. `outcome`: ok; stale (the leader
     /// applied it, but this member had not caught up within 2 s, so a read here right after may
-    /// not show it yet); error (the leader refused it, or no answer).
+    /// not show it yet); refused (the leader answered no, e.g. access or schema); unavailable (no
+    /// leader reachable, or no answer: it may or may not have been applied).
     fn forwarded_write(&self, _outcome: &str) {}
 }
 

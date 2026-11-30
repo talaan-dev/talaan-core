@@ -13,7 +13,8 @@ All notable changes to this project are documented here. The format follows
   waits up to 2 s until it has applied the result, so a client reading back from the same member sees its write.
   Read-only replicas still refer. The transport is talaan-raft's (by Franco; design and transport by Carl).
 - `Observer::forwarded_write(outcome)`: ok, stale (committed on the leader, but this member had not caught up
-  within 2 s, so a read here right after may not show it yet) or error. The write is reported as successful
+  within 2 s, so a read here right after may not show it yet), refused (the leader said no) or unavailable (no
+  leader, or no answer). The write is reported as successful
   either way.
 - `Principal`, `Client`, `DirError` and `Modification` are serializable.
 
