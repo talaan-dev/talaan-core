@@ -1766,14 +1766,46 @@ impl Directory {
             .collect())
     }
 
+    /// A directory manager: the configured admin, or a user the rules let read and write every
+    /// attribute of every naming context. Worked out on each call from the current rules and group
+    /// memberships, never stored, so narrowing a rule or leaving a group ends it at once. A user
+    /// whose own entry is a suffix is never one through that suffix's `self` rule.
+    ///
+    /// It unlocks only what reading everything already gives (the change feed, admin views).
+    /// Whatever is the configured admin's alone (export and backup, unlocking accounts, cluster
+    /// membership, limit exemptions, config) keeps its admin check and never calls this, or a
+    /// write-everything rule would quietly become full admin (Patrick). A test pins its callers.
+    pub fn is_directory_manager(&self, who: &Principal) -> bool {
+        match who {
+            Principal::Admin(_) => true,
+            Principal::User(me) => {
+                !self.suffixes.contains(me)
+                    && self.suffixes.iter().all(|s| {
+                        matches!(
+                            self.rights(who, s),
+                            Ok(Rights {
+                                read: Visible::All,
+                                write: Writable::All { .. },
+                                ..
+                            })
+                        )
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// The change feed, for consumers that must not miss events (webhooks are best effort).
+    /// Directory managers only; password hashes are left out.
     pub fn events_after(
         &self,
         who: &Principal,
         after: u64,
         limit: usize,
     ) -> Result<Vec<DirectoryEvent>, DirError> {
-        Self::require_admin(who)?;
+        if !self.is_directory_manager(who) {
+            return Err(DirError::InsufficientAccess);
+        }
         Ok(self
             .store
             .events_after(after, limit.min(1000))?
@@ -1782,7 +1814,8 @@ impl Directory {
             .collect())
     }
 
-    /// The raw log, password hashes included, for backups and replicas. Admin only.
+    /// The raw log, password hashes included, for backups and replicas. The configured admin
+    /// only, never a directory manager.
     pub fn export_after(
         &self,
         who: &Principal,

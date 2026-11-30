@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `Directory::is_directory_manager(who)`: the configured admin, or a user the access rules let read and write every
+  attribute of every naming context (from `rights()` at each suffix). Worked out on each call, never stored: leaving
+  a group or narrowing a rule ends it at once. A user whose own entry is a suffix doesn't become one through that
+  suffix's `self` rule.
+
+### Changed
+- `events_after()` (the change feed) accepts directory managers, not only the configured admin. Password hashes stay
+  out of it. `export_after()` (the raw log, for backups and replicas) stays the configured admin's.
+
 ### Security
 - Lockout is the configured admin's: only the admin (and the server, after failed logins) may set or clear
   `talaanLockedUntil` and `pwdAccountLockedTime`, on modify and on add. Access rules never grant them, so a user with
