@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- Lockout is the configured admin's: only the admin (and the server, after failed logins) may set or clear
+  `talaanLockedUntil` and `pwdAccountLockedTime`, on modify and on add. Access rules never grant them, so a user with
+  a write-everything rule (a directory manager) can no longer unlock or disable accounts with a plain LDAP modify or
+  SCIM. `rights()` leaves them out of `write` for everyone but the admin (found by Carl).
+
 ## [0.4.5] - 2026-12-01
 
 ### Added

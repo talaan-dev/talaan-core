@@ -2287,3 +2287,79 @@ fn reports_by_manager_can_be_searched_as_of_a_past_time() {
     assert_eq!(reports("carol", None), bob);
     assert!(reports("carol", Some(AsOf::Seq(then))).is_empty());
 }
+
+#[test]
+fn only_the_admin_changes_lockout_whatever_the_rules_say() {
+    // A write-everything rule (a directory manager) still can't lock, unlock or disable anyone.
+    let rules = vec![
+        AclRule::new(
+            "",
+            "dn:uid=mia,ou=people,dc=x",
+            &["read", "write", "add"],
+            None,
+        )
+        .unwrap(),
+    ];
+    let (store, d) = dir_with(|d| d.with_acl(rules, true));
+    let a = admin();
+    let c = Client::default();
+    for u in ["mia", "ann"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    let mia = d
+        .bind(&c, "uid=mia,ou=people,dc=x", "mia-password")
+        .unwrap();
+    let ann = "uid=ann,ou=people,dc=x";
+    let when = vec!["20991231235959Z".to_string()];
+    // The admin may set and clear both.
+    for attr in ["talaanLockedUntil", "pwdAccountLockedTime"] {
+        d.modify(&a, ann, &[Modification::Replace(attr.into(), when.clone())])
+            .unwrap();
+    }
+    for (attr, m) in [
+        (
+            "talaanLockedUntil",
+            Modification::Delete("talaanLockedUntil".into(), vec![]),
+        ),
+        (
+            "pwdAccountLockedTime",
+            Modification::Delete("pwdAccountLockedTime".into(), vec![]),
+        ),
+        (
+            "talaanlockeduntil",
+            Modification::Replace("talaanlockeduntil".into(), when.clone()),
+        ),
+        (
+            "pwdAccountLockedTime",
+            Modification::Add("pwdAccountLockedTime".into(), when.clone()),
+        ),
+    ] {
+        assert_eq!(
+            d.modify(&mia, ann, &[m]),
+            Err(DirError::InsufficientAccess),
+            "{attr}"
+        );
+        assert!(!d.rights(&mia, ann).unwrap().write.allows(attr), "{attr}");
+    }
+    // Other attributes stay writable for her, and the lock is still there.
+    d.modify(
+        &mia,
+        ann,
+        &[Modification::Replace("title".into(), vec!["x".into()])],
+    )
+    .unwrap();
+    assert!(d.rights(&mia, ann).unwrap().write.allows("title"));
+    let e = store.get(ann).unwrap().unwrap();
+    assert!(e.get("talaanLockedUntil").is_some() && e.get("pwdAccountLockedTime").is_some());
+    // Nor on a new entry.
+    assert_eq!(
+        d.add(
+            &mia,
+            person("bob").with("pwdAccountLockedTime", &["20991231235959Z"])
+        ),
+        Err(DirError::InsufficientAccess)
+    );
+    d.add(&mia, person("bob")).unwrap();
+    // The admin's rights still include them.
+    assert!(d.rights(&a, ann).unwrap().write.allows("talaanLockedUntil"));
+}
