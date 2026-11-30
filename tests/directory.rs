@@ -2383,3 +2383,118 @@ fn directory_manager_has_only_its_reviewed_callers() {
         "admin-only checks kept"
     );
 }
+
+#[test]
+fn only_the_admin_changes_lockout_whatever_the_rules_say() {
+    // A write-everything rule (a directory manager) still can't lock, unlock or disable anyone.
+    let rules = vec![
+        AclRule::new(
+            "",
+            "dn:uid=mia,ou=people,dc=x",
+            &["read", "write", "add", "delete"],
+            None,
+        )
+        .unwrap(),
+    ];
+    let (store, d) = dir_with(|d| d.with_acl(rules, true));
+    let a = admin();
+    let c = Client::default();
+    for u in ["mia", "ann"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    let mia = d
+        .bind(&c, "uid=mia,ou=people,dc=x", "mia-password")
+        .unwrap();
+    let ann = "uid=ann,ou=people,dc=x";
+    let when = vec!["20991231235959Z".to_string()];
+    // The admin may set and clear both.
+    for attr in ["talaanLockedUntil", "pwdAccountLockedTime"] {
+        d.modify(&a, ann, &[Modification::Replace(attr.into(), when.clone())])
+            .unwrap();
+    }
+    for (attr, m) in [
+        (
+            "talaanLockedUntil",
+            Modification::Delete("talaanLockedUntil".into(), vec![]),
+        ),
+        (
+            "pwdAccountLockedTime",
+            Modification::Delete("pwdAccountLockedTime".into(), vec![]),
+        ),
+        (
+            "talaanlockeduntil",
+            Modification::Replace("talaanlockeduntil".into(), when.clone()),
+        ),
+        (
+            "pwdAccountLockedTime",
+            Modification::Add("pwdAccountLockedTime".into(), when.clone()),
+        ),
+    ] {
+        assert_eq!(
+            d.modify(&mia, ann, &[m]),
+            Err(DirError::InsufficientAccess),
+            "{attr}"
+        );
+        assert!(!d.rights(&mia, ann).unwrap().write.allows(attr), "{attr}");
+    }
+    // Other attributes stay writable for her, and the lock is still there.
+    d.modify(
+        &mia,
+        ann,
+        &[Modification::Replace("title".into(), vec!["x".into()])],
+    )
+    .unwrap();
+    assert!(d.rights(&mia, ann).unwrap().write.allows("title"));
+    let e = store.get(ann).unwrap().unwrap();
+    assert!(e.get("talaanLockedUntil").is_some() && e.get("pwdAccountLockedTime").is_some());
+    // Nor on a new entry.
+    assert_eq!(
+        d.add(
+            &mia,
+            person("bob").with("pwdAccountLockedTime", &["20991231235959Z"])
+        ),
+        Err(DirError::InsufficientAccess)
+    );
+    d.add(&mia, person("bob")).unwrap();
+    // Nor through a rename, which writes the new RDN's value into the entry.
+    assert_eq!(
+        d.rename(
+            &mia,
+            "uid=bob,ou=people,dc=x",
+            "pwdAccountLockedTime=20991231235959Z",
+            false,
+            None
+        ),
+        Err(DirError::InsufficientAccess)
+    );
+    d.rename(&mia, "uid=bob,ou=people,dc=x", "uid=rob", true, None)
+        .unwrap();
+    d.rename(&mia, "uid=rob,ou=people,dc=x", "uid=bob", true, None)
+        .unwrap();
+    // Server-kept attributes can't name an entry, for anyone.
+    assert!(matches!(
+        d.rename(&a, "uid=bob,ou=people,dc=x", "modifiersName=x", false, None),
+        Err(DirError::Unwilling(_))
+    ));
+    // The admin may; then a non-admin can't drop that value with delete_old_rdn.
+    d.rename(
+        &a,
+        "uid=bob,ou=people,dc=x",
+        "talaanLockedUntil=20991231235959Z",
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        d.rename(
+            &mia,
+            "talaanLockedUntil=20991231235959Z,ou=people,dc=x",
+            "uid=bob",
+            true,
+            None
+        ),
+        Err(DirError::InsufficientAccess)
+    );
+    // The admin's rights still include them.
+    assert!(d.rights(&a, ann).unwrap().write.allows("talaanLockedUntil"));
+}

@@ -16,6 +16,17 @@ All notable changes to this project are documented here. The format follows
 - `events_after()` (the change feed) accepts directory managers, not only the configured admin. Password hashes stay
   out of it. `export_after()` (the raw log, for backups and replicas) stays the configured admin's.
 
+### Security
+- Lockout is the configured admin's: only the admin (and the server, after failed logins) may set or clear
+  `talaanLockedUntil` and `pwdAccountLockedTime`, on modify, on add and on rename (as the new RDN, or an old RDN
+  value deleted with `deleteoldrdn`). Access rules never grant them, so a user with
+  a write-everything rule (a directory manager) can no longer unlock or disable accounts with a plain LDAP modify or
+  SCIM. `rights()` leaves them out of `write` for everyone but the admin (found by Carl). This changes behaviour: a
+  delegated helpdesk (any non-admin with write rules) can no longer unlock or disable accounts, and a SCIM `active`
+  change (which maps to `pwdAccountLockedTime`) by a non-admin caller now gets 403. Unlocking and disabling are the
+  configured admin's. A server-kept attribute (`modifiersName`, …) can no longer name an entry, for anyone (found by
+  Carl).
+
 ## [0.4.5] - 2026-12-01
 
 ### Added

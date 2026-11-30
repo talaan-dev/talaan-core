@@ -335,6 +335,14 @@ fn is_operational(name: &str) -> bool {
     OPERATIONAL.contains(&name.to_lowercase().as_str())
 }
 
+/// Lockout state: set by the server (failed logins) or by the configured admin, and cleared only
+/// by them. Access rules never grant it, so a write-everything rule can't unlock an account.
+const LOCKOUT: &[&str] = &["talaanlockeduntil", "pwdaccountlockedtime"];
+
+fn is_lockout(name: &str) -> bool {
+    LOCKOUT.contains(&name.to_lowercase().as_str())
+}
+
 /// Hash new `userPassword` values. Only the admin (imports, restores, SCIM provisioning) may
 /// store a value that is already a hash; anyone else's value is hashed as the password it is,
 /// so nobody can plant a weak or hostile hash. A recognised hash this build cannot verify is
@@ -1247,6 +1255,9 @@ impl Directory {
         if own {
             except.push("userpassword".into());
         }
+        if !admin {
+            except.extend(LOCKOUT.iter().map(|a| a.to_string()));
+        }
         let raw = if admin {
             Visible::All
         } else {
@@ -1899,6 +1910,9 @@ impl Directory {
         if !self.allows(who, Right::Add, &norm, None) {
             return Err(DirError::InsufficientAccess);
         }
+        if !matches!(who, Principal::Admin(_)) && entry.attrs.keys().any(|k| is_lockout(k)) {
+            return Err(DirError::InsufficientAccess);
+        }
         if entry.get("objectClass").is_none() {
             return Err(DirError::ObjectClassViolation(
                 "objectClass is required".into(),
@@ -1987,6 +2001,9 @@ impl Directory {
                 return Err(DirError::Unwilling(format!(
                     "{a} is maintained by the server"
                 )));
+            }
+            if is_lockout(a) && !matches!(who, Principal::Admin(_)) {
+                return Err(DirError::InsufficientAccess);
             }
             if !self.allows(who, Right::Write, &norm, Some(a)) {
                 return Err(DirError::InsufficientAccess);
@@ -2182,6 +2199,20 @@ impl Directory {
             )));
         }
         if !self.allows(who, Right::Delete, &old, None) || !self.allows(who, Right::Add, &new, None)
+        {
+            return Err(DirError::InsufficientAccess);
+        }
+        // A rename writes the new RDN's value into the entry (and may delete the old one), so it
+        // follows modify's rules: server-kept attributes are nobody's, lockout is the admin's.
+        if is_operational(&new_attr) {
+            return Err(DirError::Unwilling(format!(
+                "{new_attr} is maintained by the server"
+            )));
+        }
+        let old_attr = dn::rdn(&entry.dn).map(|(a, _)| a);
+        if !matches!(who, Principal::Admin(_))
+            && (is_lockout(&new_attr)
+                || (delete_old_rdn && old_attr.is_some_and(|a| is_lockout(&a))))
         {
             return Err(DirError::InsufficientAccess);
         }
