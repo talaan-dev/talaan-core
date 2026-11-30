@@ -11,7 +11,14 @@ All notable changes to this project are documented here. The format follows
   `talaanLockedUntil;x`, `modifiersName;x`) are refused on modify, add and rename, for everyone. A user with a
   write-everything rule could store `userPassword;x`: it skipped hashing and redaction, so its value came back to
   every reader and in the change feed and backups (logins were unaffected: they read `userPassword` itself). Options
-  on other attributes (`description;lang-en`, `;binary`) still work (found by Patrick).
+  on other attributes (`description;lang-en`, `;binary`) still work (found by Patrick, confirmed by Franco).
+- Secrets are redacted by the name before any `;option`, so a `userPassword;x` already stored by 0.4.6 or earlier no
+  longer leaves the server (search, history, the change feed, webhooks) as soon as you upgrade. The admin's backup
+  (`export_after`) still holds it, and the configured admin may delete it (deleting is the only change allowed). If
+  non-admins had write-everything rules, or a tool ever wrote `userPassword` with an option: take a backup
+  (`talaan backup -o backup.jsonl`), `grep -i 'userpassword;' backup.jsonl` for the entries, delete those values as
+  the admin, and change those users' passwords. The old values stay in history and in older backups until you
+  compact (`talaan compact`) and replace the backups (found by Carl).
 
 ## [0.4.6] - 2026-12-01
 

@@ -347,6 +347,7 @@ fn is_lockout(name: &str) -> bool {
 /// hashing, redaction and the rules above (they key on the bare name), so they're refused there.
 fn option_on_protected(name: &str) -> Option<DirError> {
     let (base, _) = name.split_once(';')?;
+    let base = base.trim();
     (base.eq_ignore_ascii_case("userPassword") || is_lockout(base) || is_operational(base))
         .then(|| DirError::Unwilling(format!("attribute options aren't supported on {base}")))
 }
@@ -2008,7 +2009,12 @@ impl Directory {
         }
         for m in mods {
             let a = mod_attr(m);
-            if let Some(e) = option_on_protected(a) {
+            // The configured admin may still delete one stored by 0.4.6 or earlier, to clean up.
+            let admin_delete =
+                matches!(who, Principal::Admin(_)) && matches!(m, Modification::Delete(..));
+            if let Some(e) = option_on_protected(a)
+                && !admin_delete
+            {
                 return Err(e);
             }
             if is_operational(a) {

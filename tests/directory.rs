@@ -2553,6 +2553,14 @@ fn attribute_options_never_reach_passwords_lockout_or_server_kept_attributes() {
             Err(DirError::Unwilling(_))
         ));
     }
+    assert!(matches!(
+        d.modify(
+            &mia,
+            ann,
+            &[Modification::Delete("userPassword;x".into(), vec![])]
+        ),
+        Err(DirError::Unwilling(_))
+    ));
     // Options on other attributes still work (e.g. language tags, ;binary).
     d.modify(
         &mia,
@@ -2570,4 +2578,70 @@ fn attribute_options_never_reach_passwords_lockout_or_server_kept_attributes() {
             .all(|k| !k.contains("userpassword;") && !k.contains("lockeduntil;"))
     );
     assert!(!format!("{:?}", d.events_after(&a, 0, 1000).unwrap()).contains("plain"));
+}
+
+#[test]
+fn an_optioned_password_stored_before_the_fix_stays_hidden_except_in_backups() {
+    let (store, d) = dir_with(|d| d);
+    let a = admin();
+    d.add(&a, person("ann")).unwrap();
+    let ann = "uid=ann,ou=people,dc=x";
+    // What a 0.4.6 log may hold: replayed as-is after the upgrade.
+    let mut old = store.get(ann).unwrap().unwrap();
+    old.set("userPassword;x", vec!["plain-old".into()]);
+    store
+        .import(&DirectoryEvent {
+            seq: store.head().unwrap() + 1,
+            at_ms: 1,
+            actor: "uid=mia,ou=people,dc=x".into(),
+            dn: ann.into(),
+            kind: EventKind::Modified,
+            entry: Some(old),
+            from: None,
+        })
+        .unwrap();
+    let leaks = |s: String| s.contains("plain-old");
+    let found = d
+        .search(&a, ann, talaan_core::Scope::Base, &all(), &[], None)
+        .unwrap();
+    assert!(!leaks(format!("{found:?}")), "search");
+    assert!(
+        !leaks(format!("{:?}", d.history(&a, ann).unwrap())),
+        "history"
+    );
+    assert!(
+        !leaks(format!("{:?}", d.events_after(&a, 0, 1000).unwrap())),
+        "change feed"
+    );
+    // The admin's backup keeps it, so it can be found and deleted.
+    assert!(
+        leaks(format!("{:?}", d.export_after(&a, 0, 1000).unwrap())),
+        "backup"
+    );
+    // Only the configured admin may delete it; nobody may add or replace one.
+    assert!(matches!(
+        d.modify(
+            &a,
+            ann,
+            &[Modification::Replace(
+                "userPassword;x".into(),
+                vec!["n".into()]
+            )]
+        ),
+        Err(DirError::Unwilling(_))
+    ));
+    d.modify(
+        &a,
+        ann,
+        &[Modification::Delete("userPassword;x".into(), vec![])],
+    )
+    .unwrap();
+    assert!(
+        store
+            .get(ann)
+            .unwrap()
+            .unwrap()
+            .get("userPassword;x")
+            .is_none()
+    );
 }
