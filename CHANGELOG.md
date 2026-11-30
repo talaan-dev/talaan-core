@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-11-30
+
+### Security
+- `memberOf` lists only groups the reader may read (direct and nested), and filters on `memberOf` see only
+  those, so neither reveals hidden groups. Access rules still use the real membership. By Carl.
+
+### Upgrade note
+- With `keep_default_rules = false`, a non-admin service account that cannot read the groups (for example the bind
+  DN of Keycloak or SSSD) now gets an empty `memberOf`: give it read access to `ou=groups`. The default rules let
+  users read groups, so nothing changes there.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added
