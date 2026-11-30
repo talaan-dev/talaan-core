@@ -60,6 +60,12 @@ fn same(attr: &str, a: &str, b: &str) -> bool {
 /// Never returned, never logged.
 pub const SECRET: &[&str] = &["userpassword"];
 
+/// Whether `name` is a secret attribute, whatever its `;options` (`userPassword;x` is one).
+pub fn is_secret(name: &str) -> bool {
+    let base = name.split(';').next().unwrap_or_default().trim();
+    SECRET.iter().any(|s| base.eq_ignore_ascii_case(s))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attribute {
     /// Name as first written, for display.
@@ -164,12 +170,11 @@ impl Entry {
         Ok(())
     }
 
-    /// A copy with secrets removed, for anything leaving the server.
+    /// A copy with secrets removed, for anything leaving the server. Matched on the name before
+    /// any `;option`, so a `userPassword;x` stored by 0.4.6 or earlier stays hidden too.
     pub fn redacted(&self) -> Entry {
         let mut e = self.clone();
-        for s in SECRET {
-            e.attrs.remove(*s);
-        }
+        e.attrs.retain(|k, _| !is_secret(k));
         e
     }
 }
@@ -177,6 +182,22 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacted_drops_secrets_with_any_option() {
+        let e = Entry::new("uid=a,dc=x")
+            .with("userPassword", &["{ARGON2}x"])
+            .with("userPassword;x", &["plain"])
+            .with("USERPASSWORD;binary", &["plain"])
+            .with("description;lang-en", &["kept"]);
+        let r = e.redacted();
+        assert!(
+            r.attrs.keys().all(|k| !k.starts_with("userpassword")),
+            "{:?}",
+            r.attrs.keys()
+        );
+        assert!(r.get("description;lang-en").is_some());
+    }
 
     #[test]
     fn modifications() {

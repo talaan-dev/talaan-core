@@ -343,6 +343,15 @@ fn is_lockout(name: &str) -> bool {
     LOCKOUT.contains(&name.to_lowercase().as_str())
 }
 
+/// `userPassword;x`, `talaanLockedUntil;x`, `modifiersName;x`: attribute options would slip past
+/// hashing, redaction and the rules above (they key on the bare name), so they're refused there.
+fn option_on_protected(name: &str) -> Option<DirError> {
+    let (base, _) = name.split_once(';')?;
+    let base = base.trim();
+    (base.eq_ignore_ascii_case("userPassword") || is_lockout(base) || is_operational(base))
+        .then(|| DirError::Unwilling(format!("attribute options aren't supported on {base}")))
+}
+
 /// Hash new `userPassword` values. Only the admin (imports, restores, SCIM provisioning) may
 /// store a value that is already a hash; anyone else's value is hashed as the password it is,
 /// so nobody can plant a weak or hostile hash. A recognised hash this build cannot verify is
@@ -1564,8 +1573,10 @@ impl Directory {
                 if !dn::in_scope(&d, &base, scope) {
                     return None;
                 }
-                // Filters see only what the requester may read, so they cannot probe hidden values.
-                let mut e = self.readable(who, &d, e)?;
+                // Filters see only what the requester may read, so they cannot probe hidden values:
+                // not attributes the rules hide, and never secrets (`userPassword` and its options),
+                // which nobody reads back. Otherwise a substring filter walks out a hash.
+                let mut e = self.readable(who, &d, e)?.redacted();
                 if want_member_of {
                     self.add_member_of(who, &mut e, &d, at_seq, &mut group_seen);
                 }
@@ -1720,7 +1731,7 @@ impl Directory {
         attr: &str,
         value: &str,
     ) -> Result<bool, DirError> {
-        if attr.eq_ignore_ascii_case("userpassword") {
+        if crate::domain::entry::is_secret(attr) {
             return Err(DirError::InsufficientAccess);
         }
         let norm = dn::normalize(target)?;
@@ -1910,6 +1921,9 @@ impl Directory {
         if !self.allows(who, Right::Add, &norm, None) {
             return Err(DirError::InsufficientAccess);
         }
+        if let Some(e) = entry.attrs.keys().find_map(|k| option_on_protected(k)) {
+            return Err(e);
+        }
         if !matches!(who, Principal::Admin(_)) && entry.attrs.keys().any(|k| is_lockout(k)) {
             return Err(DirError::InsufficientAccess);
         }
@@ -1997,6 +2011,14 @@ impl Directory {
         }
         for m in mods {
             let a = mod_attr(m);
+            // The configured admin may still delete one stored by 0.4.6 or earlier, to clean up.
+            let admin_delete =
+                matches!(who, Principal::Admin(_)) && matches!(m, Modification::Delete(..));
+            if let Some(e) = option_on_protected(a)
+                && !admin_delete
+            {
+                return Err(e);
+            }
             if is_operational(a) {
                 return Err(DirError::Unwilling(format!(
                     "{a} is maintained by the server"
@@ -2204,6 +2226,9 @@ impl Directory {
         }
         // A rename writes the new RDN's value into the entry (and may delete the old one), so it
         // follows modify's rules: server-kept attributes are nobody's, lockout is the admin's.
+        if let Some(e) = option_on_protected(&new_attr) {
+            return Err(e);
+        }
         if is_operational(&new_attr) {
             return Err(DirError::Unwilling(format!(
                 "{new_attr} is maintained by the server"

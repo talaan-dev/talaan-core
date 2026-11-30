@@ -2498,3 +2498,322 @@ fn only_the_admin_changes_lockout_whatever_the_rules_say() {
     // The admin's rights still include them.
     assert!(d.rights(&a, ann).unwrap().write.allows("talaanLockedUntil"));
 }
+
+#[test]
+fn attribute_options_never_reach_passwords_lockout_or_server_kept_attributes() {
+    // `userPassword;x` would skip hashing and redaction; `talaanLockedUntil;x` the admin-only rule.
+    let rules = vec![
+        AclRule::new(
+            "",
+            "dn:uid=mia,ou=people,dc=x",
+            &["read", "write", "add", "delete"],
+            None,
+        )
+        .unwrap(),
+    ];
+    let (store, d) = dir_with(|d| d.with_acl(rules, true));
+    let a = admin();
+    let c = Client::default();
+    for u in ["mia", "ann"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    let mia = d
+        .bind(&c, "uid=mia,ou=people,dc=x", "mia-password")
+        .unwrap();
+    let ann = "uid=ann,ou=people,dc=x";
+    for who in [&mia, &a] {
+        for attr in [
+            "userPassword;x",
+            "USERPASSWORD;binary",
+            "talaanLockedUntil;x",
+            "pwdAccountLockedTime;y",
+            "modifiersName;z",
+        ] {
+            assert!(
+                matches!(
+                    d.modify(
+                        who,
+                        ann,
+                        &[Modification::Replace(
+                            attr.into(),
+                            vec!["20991231235959Z".into()]
+                        )]
+                    ),
+                    Err(DirError::Unwilling(_))
+                ),
+                "{who:?} {attr}"
+            );
+        }
+        assert!(matches!(
+            d.add(who, person("bob").with("userPassword;x", &["plain"])),
+            Err(DirError::Unwilling(_))
+        ));
+        assert!(matches!(
+            d.rename(who, ann, "userPassword;x=plain", false, None),
+            Err(DirError::Unwilling(_))
+        ));
+    }
+    assert!(matches!(
+        d.modify(
+            &mia,
+            ann,
+            &[Modification::Delete("userPassword;x".into(), vec![])]
+        ),
+        Err(DirError::Unwilling(_))
+    ));
+    // Options on other attributes still work (e.g. language tags, ;binary).
+    d.modify(
+        &mia,
+        ann,
+        &[Modification::Replace(
+            "description;lang-en".into(),
+            vec!["hi".into()],
+        )],
+    )
+    .unwrap();
+    let e = store.get(ann).unwrap().unwrap();
+    assert!(
+        e.attrs
+            .keys()
+            .all(|k| !k.contains("userpassword;") && !k.contains("lockeduntil;"))
+    );
+    assert!(!format!("{:?}", d.events_after(&a, 0, 1000).unwrap()).contains("plain"));
+}
+
+#[test]
+fn an_optioned_password_stored_before_the_fix_stays_hidden_except_in_backups() {
+    let (store, d) = dir_with(|d| d);
+    let a = admin();
+    d.add(&a, person("ann")).unwrap();
+    let ann = "uid=ann,ou=people,dc=x";
+    // What a 0.4.6 log may hold: replayed as-is after the upgrade.
+    let mut old = store.get(ann).unwrap().unwrap();
+    old.set("userPassword;x", vec!["plain-old".into()]);
+    store
+        .import(&DirectoryEvent {
+            seq: store.head().unwrap() + 1,
+            at_ms: 1,
+            actor: "uid=mia,ou=people,dc=x".into(),
+            dn: ann.into(),
+            kind: EventKind::Modified,
+            entry: Some(old),
+            from: None,
+        })
+        .unwrap();
+    let leaks = |s: String| s.contains("plain-old");
+    let found = d
+        .search(&a, ann, talaan_core::Scope::Base, &all(), &[], None)
+        .unwrap();
+    assert!(!leaks(format!("{found:?}")), "search");
+    assert!(
+        !leaks(format!("{:?}", d.history(&a, ann).unwrap())),
+        "history"
+    );
+    assert!(
+        !leaks(format!("{:?}", d.events_after(&a, 0, 1000).unwrap())),
+        "change feed"
+    );
+    // The admin's backup keeps it, so it can be found and deleted.
+    assert!(
+        leaks(format!("{:?}", d.export_after(&a, 0, 1000).unwrap())),
+        "backup"
+    );
+    // Only the configured admin may delete it; nobody may add or replace one.
+    assert!(matches!(
+        d.modify(
+            &a,
+            ann,
+            &[Modification::Replace(
+                "userPassword;x".into(),
+                vec!["n".into()]
+            )]
+        ),
+        Err(DirError::Unwilling(_))
+    ));
+    d.modify(
+        &a,
+        ann,
+        &[Modification::Delete("userPassword;x".into(), vec![])],
+    )
+    .unwrap();
+    assert!(
+        store
+            .get(ann)
+            .unwrap()
+            .unwrap()
+            .get("userPassword;x")
+            .is_none()
+    );
+}
+
+#[test]
+fn filters_never_see_password_hashes_now_or_in_the_past() {
+    // HIGH-34: a filter on userPassword was evaluated before redaction, so substring filters
+    // walked out every user's stored hash. Filters now see what the reader can read back.
+    let (store, d) = dir_with(|d| d);
+    let a = admin();
+    let c = Client::default();
+    for u in ["alice", "eve"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    let eve = d
+        .bind(&c, "uid=eve,ou=people,dc=x", "eve-password")
+        .unwrap();
+    let then = store.head().unwrap();
+    // A value stored with an option by 0.4.6 or earlier.
+    let alice = "uid=alice,ou=people,dc=x";
+    let mut old = store.get(alice).unwrap().unwrap();
+    old.set("userPassword;x", vec!["plain-old".into()]);
+    store
+        .import(&DirectoryEvent {
+            seq: then + 1,
+            at_ms: 1,
+            actor: "uid=mia,ou=people,dc=x".into(),
+            dn: alice.into(),
+            kind: EventKind::Modified,
+            entry: Some(old),
+            from: None,
+        })
+        .unwrap();
+    let sub = |attr: &str, initial: &str| Filter::Substring {
+        attr: attr.into(),
+        initial: Some(initial.into()),
+        any: vec![],
+        last: None,
+    };
+    let hash = store
+        .get(alice)
+        .unwrap()
+        .unwrap()
+        .get("userPassword")
+        .unwrap()[0]
+        .clone();
+    let probes = [
+        Filter::Present("userPassword".into()),
+        Filter::Equal("userPassword".into(), hash.clone()),
+        sub("userPassword", "{ARGON2}"),
+        sub("USERPASSWORD", &hash[..20]),
+        Filter::GreaterOrEqual("userPassword".into(), "{".into()),
+        Filter::LessOrEqual("userPassword".into(), "{ZZZ".into()),
+        Filter::Present("userPassword;x".into()),
+        Filter::Equal("userPassword;x".into(), "plain-old".into()),
+        sub("userPassword;x", "pl"),
+    ];
+    for who in [&eve, &a] {
+        for f in &probes {
+            for as_of in [None, Some(AsOf::Seq(then))] {
+                let hits = d
+                    .search(who, "ou=people,dc=x", Scope::Sub, f, &[], as_of)
+                    .unwrap();
+                assert!(hits.is_empty(), "{who:?} {f:?} {as_of:?}: {}", hits.len());
+            }
+        }
+        // Wrapped in And/Or, with a last-part substring, and on the reader's own entry.
+        let wrapped = [
+            Filter::And(vec![
+                Filter::Equal("uid".into(), "alice".into()),
+                sub("userPassword", "{"),
+            ]),
+            Filter::Or(vec![
+                Filter::Equal("uid".into(), "nobody".into()),
+                Filter::Present("userPassword".into()),
+            ]),
+            Filter::Substring {
+                attr: "userPassword".into(),
+                initial: None,
+                any: vec!["argon".into()],
+                last: Some(hash[hash.len() - 3..].into()),
+            },
+            Filter::And(vec![
+                Filter::Equal("uid".into(), "eve".into()),
+                sub("userPassword", "{ARGON2}"),
+            ]),
+        ];
+        for f in &wrapped {
+            let hits = d
+                .search(who, "ou=people,dc=x", Scope::Sub, f, &[], None)
+                .unwrap();
+            assert!(hits.is_empty(), "{who:?} {f:?}");
+        }
+        // Negations can't tell entries apart either: every entry lacks it alike.
+        let not = Filter::Not(Box::new(sub("userPassword", "{ARGON2}")));
+        let n = d
+            .search(who, "ou=people,dc=x", Scope::Sub, &not, &[], None)
+            .unwrap();
+        assert!(n.iter().any(|e| e.dn == alice) && n.iter().any(|e| e.dn.starts_with("uid=eve")));
+        // compare refuses secrets whatever the options.
+        for attr in ["userPassword", "userPassword;x", " USERPASSWORD ;binary"] {
+            assert_eq!(
+                d.compare(who, alice, attr, "plain-old"),
+                Err(DirError::InsufficientAccess),
+                "{attr}"
+            );
+        }
+    }
+    // Other filters still work, now and in the past.
+    let f = Filter::Equal("uid".into(), "alice".into());
+    assert_eq!(
+        d.search(&eve, "ou=people,dc=x", Scope::Sub, &f, &[], None)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        d.search(
+            &eve,
+            "ou=people,dc=x",
+            Scope::Sub,
+            &f,
+            &[],
+            Some(AsOf::Seq(then))
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn a_filter_on_an_attribute_the_rules_hide_matches_nothing() {
+    // Users read only cn and sn of people; a filter on mail can't tell who has which address.
+    let rules =
+        vec![AclRule::new("ou=people,dc=x", "users", &["read"], Some(&["cn", "sn"])).unwrap()];
+    let (_, d) = dir_with(|d| d.with_acl(rules, false));
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("alice").with("mail", &["alice@x"]))
+        .unwrap();
+    d.add(&a, person("eve")).unwrap();
+    let eve = d
+        .bind(&c, "uid=eve,ou=people,dc=x", "eve-password")
+        .unwrap();
+    for f in [
+        Filter::Present("mail".into()),
+        Filter::Equal("mail".into(), "alice@x".into()),
+        Filter::Substring {
+            attr: "mail".into(),
+            initial: Some("al".into()),
+            any: vec![],
+            last: None,
+        },
+    ] {
+        let hits = d
+            .search(&eve, "ou=people,dc=x", Scope::Sub, &f, &[], None)
+            .unwrap();
+        assert!(hits.is_empty(), "{f:?}");
+    }
+    assert_eq!(
+        d.search(
+            &a,
+            "ou=people,dc=x",
+            Scope::Sub,
+            &Filter::Present("mail".into()),
+            &[],
+            None
+        )
+        .unwrap()
+        .len(),
+        1,
+        "the admin still filters on it"
+    );
+}
