@@ -2096,8 +2096,8 @@ fn rights_say_what_a_user_may_do_with_an_entry() {
         AclRule::new(
             "ou=people,dc=x",
             "dn:uid=hr,ou=people,dc=x",
-            &["write", "add", "delete"],
-            Some(&["title", "manager"]),
+            &["write"],
+            Some(&["title", "manager", "userPassword", "entryUUID"]),
         )
         .unwrap(),
     ];
@@ -2111,25 +2111,117 @@ fn rights_say_what_a_user_may_do_with_an_entry() {
         .bind(&c, "uid=ann,ou=people,dc=x", "ann-password")
         .unwrap();
     let hr = d.bind(&c, "uid=hr,ou=people,dc=x", "hr-password").unwrap();
-    // A user, by the built-in rules: read everything; write only their own password.
+    // Your own entry, by the built-in rules: read all, write nothing by modify (your password
+    // only through Password Modify), change your own password: yes, reset it: no.
     let own = d.rights(&ann, "uid=ann,ou=people,dc=x").unwrap();
     assert_eq!(own.read, Visible::All);
-    // Attribute names come lowercased (they are case-insensitive).
-    assert_eq!(own.write, Visible::Only(vec!["userpassword".into()]));
-    assert!(!own.add && !own.delete);
+    assert_eq!(own.write, Writable::Nothing);
+    assert!(own.change_own_password && !own.reset_password && !own.add && !own.delete);
+    // Someone else's: nothing.
     let other = d.rights(&ann, "uid=hr,ou=people,dc=x").unwrap();
-    assert_eq!(other.write, Visible::Nothing);
-    // A delegated user: the attributes its rule names. Add/delete need a rule without an
-    // attribute list (entry-level), so this one grants neither.
+    assert_eq!(other.write, Writable::Nothing);
+    assert!(!other.change_own_password && !other.reset_password);
+    // A delegated helpdesk: its attributes, minus server-kept ones; it may reset the password.
     let r = d.rights(&hr, "uid=ann,ou=people,dc=x").unwrap();
     assert_eq!(
         r.write,
-        Visible::Only(vec!["title".into(), "manager".into()])
+        Writable::Only(vec![
+            "title".into(),
+            "manager".into(),
+            "userpassword".into()
+        ])
     );
-    assert!(!r.add && !r.delete);
-    // The admin: everything.
+    assert!(r.reset_password && !r.change_own_password);
+    // The admin: everything but server-kept attributes; resets anyone's password.
     let all = d.rights(&a, "uid=ann,ou=people,dc=x").unwrap();
-    assert_eq!((all.write, all.add, all.delete), (Visible::All, true, true));
+    assert!(all.write.allows("mail") && !all.write.allows("entryUUID") && all.add && all.delete);
+    assert!(all.reset_password);
+}
+
+#[test]
+fn rights_match_what_modify_accepts() {
+    let rules = vec![
+        AclRule::new(
+            "ou=people,dc=x",
+            "dn:uid=hr,ou=people,dc=x",
+            &["write"],
+            Some(&["title", "userPassword", "modifyTimestamp"]),
+        )
+        .unwrap(),
+        AclRule::new("", "self", &["write"], Some(&["mail"])).unwrap(),
+    ];
+    let (_, d) = dir_with(|d| d.with_acl(rules, true));
+    let a = admin();
+    let c = Client::default();
+    for u in ["ann", "hr"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    let ann = d
+        .bind(&c, "uid=ann,ou=people,dc=x", "ann-password")
+        .unwrap();
+    let hr = d.bind(&c, "uid=hr,ou=people,dc=x", "hr-password").unwrap();
+    let cases: &[(&Principal, &str, &str)] = &[
+        (&ann, "uid=ann,ou=people,dc=x", "mail"),
+        (&ann, "uid=ann,ou=people,dc=x", "userPassword"),
+        (&ann, "uid=ann,ou=people,dc=x", "title"),
+        (&ann, "uid=hr,ou=people,dc=x", "mail"),
+        (&hr, "uid=ann,ou=people,dc=x", "title"),
+        (&hr, "uid=ann,ou=people,dc=x", "userPassword"),
+        (&hr, "uid=ann,ou=people,dc=x", "modifyTimestamp"),
+        (&hr, "uid=ann,ou=people,dc=x", "mail"),
+        (&a, "uid=ann,ou=people,dc=x", "title"),
+        (&a, "uid=ann,ou=people,dc=x", "entryUUID"),
+    ];
+    for (who, target, attr) in cases {
+        let said = d.rights(who, target).unwrap().write.allows(attr);
+        let value = if attr.eq_ignore_ascii_case("userPassword") {
+            "new-Passw0rd-123"
+        } else {
+            "x"
+        };
+        let did = d
+            .modify(
+                who,
+                target,
+                &[Modification::Replace((*attr).into(), vec![value.into()])],
+            )
+            .is_ok();
+        assert_eq!(
+            said, did,
+            "{who:?} on {target} {attr}: rights said {said}, modify {did}"
+        );
+    }
+}
+
+#[test]
+fn your_own_history_hides_what_the_rules_hide() {
+    // Users read only cn and sn of people (no built-in rules).
+    let rules =
+        vec![AclRule::new("ou=people,dc=x", "users", &["read"], Some(&["cn", "sn"])).unwrap()];
+    let (_, d) = dir_with(|d| d.with_acl(rules, false));
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("hd").with("employeeNumber", &["42"]))
+        .unwrap();
+    let me = d.bind(&c, "uid=hd,ou=people,dc=x", "hd-password").unwrap();
+    let h = d.history(&me, "uid=hd,ou=people,dc=x").unwrap();
+    let e = h.last().and_then(|ev| ev.entry.clone()).unwrap();
+    assert!(e.get("cn").is_some(), "{e:?}");
+    assert!(
+        e.get("employeeNumber").is_none(),
+        "hidden by the rules: {e:?}"
+    );
+    // The admin sees all of it.
+    let h = d.history(&a, "uid=hd,ou=people,dc=x").unwrap();
+    assert!(
+        h.last()
+            .unwrap()
+            .entry
+            .as_ref()
+            .unwrap()
+            .get("employeeNumber")
+            .is_some()
+    );
 }
 
 #[test]
