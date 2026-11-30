@@ -17,8 +17,8 @@ All notable changes to this project are documented here. The format follows
   (`export_after`) still holds it, and the configured admin may delete it (deleting is the only change allowed). If
   non-admins had write-everything rules, or a tool ever wrote `userPassword` with an option: take a backup
   (`talaan backup -o backup.jsonl`), `grep -i 'userpassword;' backup.jsonl` for the entries, delete those values as
-  the admin, and change those users' passwords. The old values stay in history and in older backups until you
-  compact (`talaan compact`) and replace the backups (found by Carl).
+  the admin, and change those users' passwords. The old values stay stored (no longer shown) in each entry's history
+  and in older backups until you compact (`talaan compact`) and replace the backups (found by Carl).
 
 ## [0.4.6] - 2026-12-01
 
