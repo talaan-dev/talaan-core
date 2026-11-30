@@ -1759,6 +1759,11 @@ impl Directory {
     /// attribute of every naming context. Worked out on each call from the current rules and group
     /// memberships, never stored, so narrowing a rule or leaving a group ends it at once. A user
     /// whose own entry is a suffix is never one through that suffix's `self` rule.
+    ///
+    /// It unlocks only what reading everything already gives (the change feed, admin views).
+    /// Whatever is the configured admin's alone (export and backup, unlocking accounts, cluster
+    /// membership, limit exemptions, config) keeps its admin check and never calls this, or a
+    /// write-everything rule would quietly become full admin (Patrick). A test pins its callers.
     pub fn is_directory_manager(&self, who: &Principal) -> bool {
         match who {
             Principal::Admin(_) => true,

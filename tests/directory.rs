@@ -2365,3 +2365,21 @@ fn a_directory_manager_reads_and_writes_everything_and_only_while_the_rules_say_
     });
     assert!(!s.is_directory_manager(&Principal::User("dc=x".into())));
 }
+
+/// `is_directory_manager` unlocks read-equivalent things only: its callers are pinned, so a new one
+/// (which could turn a write-everything rule into admin powers) has to change this test and be
+/// reviewed. The configured admin's own checks stay as they are.
+#[test]
+fn directory_manager_has_only_its_reviewed_callers() {
+    let src = include_str!("../src/application/directory.rs");
+    assert_eq!(
+        src.matches("is_directory_manager(").count(),
+        2,
+        "definition + events_after"
+    );
+    assert_eq!(
+        src.matches("Self::require_admin(who)?").count(),
+        2,
+        "admin-only checks kept"
+    );
+}
