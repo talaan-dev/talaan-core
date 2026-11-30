@@ -18,11 +18,11 @@ All notable changes to this project are documented here. The format follows
   a time scrubber. `EntryStore::first_seq()` (a default for every store; a compacting store returns where its
   history is whole).
 - `Rights`, `Writable`, `Timeline`, `LogPoint` and `Visible` are exported; `Visible` is `Eq`.
+- Tested: a search on `manager` as of a past time returns the reports of that time (org trees in the 0.6.0 web UI).
 
 ### Security
 - `history()` of your own entry hides the attributes the access rules hide from you, as search does (found by
   Patrick).
-- Tested: a search on `manager` as of a past time returns the reports of that time (org trees in the 0.6.0 web UI).
 
 ## [0.4.4] - 2026-12-01
 
