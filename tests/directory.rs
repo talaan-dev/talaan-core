@@ -278,16 +278,18 @@ fn access_rules_delegate_a_subtree_and_hide_attributes() {
     .unwrap();
     assert_eq!(d.add(&boss, person("x")), Err(DirError::InsufficientAccess));
     d.delete(&boss, "uid=new,ou=branch,dc=x").unwrap();
-    // Default rule: a user may change their own password, not their mail.
-    d.modify(
-        &boss,
-        "uid=boss,ou=people,dc=x",
-        &[Modification::Replace(
-            "userPassword".into(),
-            vec!["n3w-password".into()],
-        )],
-    )
-    .unwrap();
+    // A user may not change their mail, nor their own password with a plain modify (0.4.4).
+    assert!(matches!(
+        d.modify(
+            &boss,
+            "uid=boss,ou=people,dc=x",
+            &[Modification::Replace(
+                "userPassword".into(),
+                vec!["n3w-password".into()],
+            )],
+        ),
+        Err(DirError::Unwilling(_))
+    ));
     assert_eq!(
         d.modify(
             &boss,
@@ -1381,15 +1383,26 @@ fn migrated_password_hashes_log_in_and_are_upgraded() {
     }
 
     // Only the admin may store a hash. A user who sets their own password to something that
-    // looks like a hash gets exactly that text as the password (Argon2id), not the hash.
+    // looks like a hash gets exactly that text as the password (Argon2id), not the hash; their
+    // own password changes only through Password Modify, with the current one (0.4.4).
     let juan_p = Principal::User("uid=juan,ou=people,dc=x".into());
-    d.modify(
+    assert!(matches!(
+        d.modify(
+            &juan_p,
+            "uid=juan,ou=people,dc=x",
+            &[Modification::Replace(
+                "userPassword".into(),
+                vec![ssha.into()],
+            )],
+        ),
+        Err(DirError::Unwilling(_))
+    ));
+    d.password_modify(
+        &c,
         &juan_p,
-        "uid=juan,ou=people,dc=x",
-        &[Modification::Replace(
-            "userPassword".into(),
-            vec![ssha.into()],
-        )],
+        Some("uid=juan,ou=people,dc=x"),
+        Some("Juan-pass-123"),
+        Some(ssha),
     )
     .unwrap();
     assert!(stored(&store)[0].starts_with("{ARGON2}"));
@@ -1629,6 +1642,396 @@ fn plain_follower_referral(
     .unwrap()
     .with_consensus(toy.clone());
     d.add(&admin(), person("nope"))
+}
+
+#[test]
+fn own_password_needs_the_current_one_on_every_path() {
+    let rules = vec![
+        AclRule::new("", "users", &["read"], None).unwrap(),
+        AclRule::new(
+            "ou=people,dc=x",
+            "dn:uid=help,ou=people,dc=x",
+            &["write"],
+            Some(&["userPassword"]),
+        )
+        .unwrap(),
+    ];
+    let (_, d) = dir_with(|d| d.with_acl(rules, true));
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("ana")).unwrap();
+    d.add(&a, person("help")).unwrap();
+    let ana = d
+        .bind(&c, "uid=ana,ou=people,dc=x", "ana-password")
+        .unwrap();
+    let me = Some("uid=ana,ou=people,dc=x");
+    let set = |who: &Principal, old: Option<&str>, new: &str| {
+        d.password_modify(&c, who, me, old, Some(new))
+    };
+
+    // Password Modify without the current password: refused, nothing changed.
+    assert!(matches!(
+        set(&ana, None, "n3w-password-1"),
+        Err(DirError::Unwilling(_))
+    ));
+    // With a wrong one: a failed login.
+    assert_eq!(
+        set(&ana, Some("wrong"), "n3w-password-1"),
+        Err(DirError::InvalidCredentials)
+    );
+    assert!(d.bind(&c, "uid=ana,ou=people,dc=x", "ana-password").is_ok());
+    // With the right one: changed.
+    set(&ana, Some("ana-password"), "n3w-password-1").unwrap();
+    assert!(
+        d.bind(&c, "uid=ana,ou=people,dc=x", "n3w-password-1")
+            .is_ok()
+    );
+
+    // A plain modify of your own password (LDAP Modify, SCIM PATCH/PUT): refused.
+    for m in [
+        Modification::Replace("userPassword".into(), vec!["x-password-2".into()]),
+        Modification::Add("UserPassword".into(), vec!["x-password-2".into()]),
+        Modification::Delete("userpassword".into(), vec![]),
+    ] {
+        assert!(
+            matches!(
+                d.modify(&ana, "uid=ana,ou=people,dc=x", std::slice::from_ref(&m)),
+                Err(DirError::Unwilling(_))
+            ),
+            "{m:?}"
+        );
+    }
+
+    // Someone else's password: an access rule, no current password needed.
+    let help = d
+        .bind(&c, "uid=help,ou=people,dc=x", "help-password")
+        .unwrap();
+    set(&help, None, "reset-by-help-1").unwrap();
+    assert!(
+        d.bind(&c, "uid=ana,ou=people,dc=x", "reset-by-help-1")
+            .is_ok()
+    );
+    // ... and the admin, always.
+    set(&a, None, "reset-by-admin-1").unwrap();
+    assert!(
+        d.bind(&c, "uid=ana,ou=people,dc=x", "reset-by-admin-1")
+            .is_ok()
+    );
+    // Without a rule, a user can't reset someone else's.
+    assert_eq!(
+        d.password_modify(
+            &c,
+            &ana,
+            Some("uid=help,ou=people,dc=x"),
+            None,
+            Some("hijack-1234")
+        ),
+        Err(DirError::InsufficientAccess)
+    );
+}
+
+#[test]
+fn a_wrong_current_password_counts_toward_lockout() {
+    let (_, d) = dir_with(|d| d);
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("bo")).unwrap();
+    let bo = d.bind(&c, "uid=bo,ou=people,dc=x", "bo-password").unwrap();
+    let me = Some("uid=bo,ou=people,dc=x");
+    let mut throttled = false;
+    for _ in 0..10 {
+        if let Err(DirError::Throttled { .. }) =
+            d.password_modify(&c, &bo, me, Some("guess"), Some("new-password-1"))
+        {
+            throttled = true;
+            break;
+        }
+    }
+    assert!(
+        throttled,
+        "guessing the current password locks the account like failed binds"
+    );
+}
+
+#[test]
+fn a_missing_account_costs_as_much_as_a_wrong_password() {
+    use std::time::{Duration, Instant};
+    let (_, d) = dir_with(|d| d);
+    d.add(&admin(), person("cy")).unwrap();
+    // Different client addresses, so address throttling doesn't kick in.
+    let time = |dn: &str, n: u8| {
+        let c = Client {
+            ip: Some(std::net::IpAddr::from([10, 9, 9, n])),
+            ..Client::default()
+        };
+        let t = Instant::now();
+        assert_eq!(
+            d.bind(&c, dn, "wrong-password"),
+            Err(DirError::InvalidCredentials)
+        );
+        t.elapsed()
+    };
+    let mut existing = Duration::MAX;
+    let mut missing = Duration::MAX;
+    for n in 0..3 {
+        existing = existing.min(time("uid=cy,ou=people,dc=x", n));
+        missing = missing.min(time("uid=nobody,ou=people,dc=x", 100 + n));
+    }
+    // Coarse: the missing account must pay a real Argon2 check too (before: microseconds).
+    assert!(
+        missing * 3 > existing,
+        "missing {missing:?} vs existing {existing:?}"
+    );
+}
+
+#[test]
+fn searches_by_users_are_bounded_and_the_admin_and_exempt_are_not() {
+    let limits = SearchLimits {
+        max_entries: 3,
+        max_paged_entries: 5,
+        time_limit_ms: 0,
+        exempt: vec![
+            "uid=svc,ou=people,dc=x".into(),
+            "cn=readers,ou=groups,dc=x".into(),
+        ],
+    };
+    let (_, d) = dir_with(|d| d.with_search_limits(limits));
+    let a = admin();
+    let c = Client::default();
+    for u in ["u0", "svc", "inreaders"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    d.add(
+        &a,
+        Entry::new("cn=readers,ou=groups,dc=x")
+            .with("objectClass", &["groupOfNames"])
+            .with("member", &["uid=inreaders,ou=people,dc=x"]),
+    )
+    .unwrap();
+    let group = |i: u32| {
+        Entry::new(format!("cn=g{i},ou=groups,dc=x"))
+            .with("objectClass", &["groupOfNames"])
+            .with("member", &["uid=u0,ou=people,dc=x"])
+            .with("description", &["bounded"])
+    };
+    for i in 1..6 {
+        d.add(&a, group(i)).unwrap();
+    }
+    let u = d.bind(&c, "uid=u0,ou=people,dc=x", "u0-password").unwrap();
+    let marked = Filter::Equal("description".into(), "bounded".into());
+    let s = |who: &Principal, paged: bool| {
+        d.search_bounded(who, "dc=x", Scope::Sub, &marked, &[], None, false, paged)
+            .map(|(e, _, end)| (e.len(), end))
+    };
+    // A user: the first 3, and "size limit exceeded".
+    assert_eq!(s(&u, false).unwrap(), (3, SearchEnd::SizeLimit));
+    // The plain search API refuses rather than show a partial list as complete.
+    assert!(matches!(
+        d.search(&u, "dc=x", Scope::Sub, &marked, &[], None),
+        Err(DirError::Unwilling(_))
+    ));
+    // Paged: up to max_paged_entries (5) in all, then the first 5 and "size limit exceeded".
+    assert_eq!(s(&u, true).unwrap(), (5, SearchEnd::Complete));
+    d.add(&a, group(6)).unwrap();
+    assert_eq!(s(&u, true).unwrap(), (5, SearchEnd::SizeLimit));
+    // Not bounded: the admin, an exempt DN, and a member of an exempt group.
+    let svc = d
+        .bind(&c, "uid=svc,ou=people,dc=x", "svc-password")
+        .unwrap();
+    let member = d
+        .bind(&c, "uid=inreaders,ou=people,dc=x", "inreaders-password")
+        .unwrap();
+    for who in [&a, &svc, &member] {
+        assert_eq!(s(who, false).unwrap(), (6, SearchEnd::Complete), "{who:?}");
+        assert_eq!(
+            d.search(who, "dc=x", Scope::Sub, &marked, &[], None)
+                .unwrap()
+                .len(),
+            6
+        );
+    }
+}
+
+#[test]
+fn a_search_that_runs_too_long_returns_what_it_found() {
+    let limits = SearchLimits {
+        time_limit_ms: 1,
+        ..SearchLimits::default()
+    };
+    let (_, d) = dir_with(|d| d.with_search_limits(limits));
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("t0")).unwrap();
+    for i in 0..600 {
+        d.add(
+            &a,
+            Entry::new(format!("cn=n{i},ou=groups,dc=x"))
+                .with("objectClass", &["groupOfNames"])
+                .with("member", &["uid=t0,ou=people,dc=x"]),
+        )
+        .unwrap();
+    }
+    let u = d.bind(&c, "uid=t0,ou=people,dc=x", "t0-password").unwrap();
+    let (found, _, end) = d
+        .search_bounded(&u, "dc=x", Scope::Sub, &all(), &[], None, false, true)
+        .unwrap();
+    assert_eq!(end, SearchEnd::TimeLimit);
+    assert!(found.len() < 600, "partial: {}", found.len());
+    assert!(matches!(
+        d.search(&u, "dc=x", Scope::Sub, &all(), &[], None),
+        Err(DirError::Unwilling(m)) if m.contains("too long")
+    ));
+    // The admin is not bounded.
+    let (all_of_it, _, end) = d
+        .search_bounded(&a, "dc=x", Scope::Sub, &all(), &[], None, false, true)
+        .unwrap();
+    assert_eq!(end, SearchEnd::Complete);
+    assert!(all_of_it.len() > 600);
+}
+
+#[test]
+fn parallel_wrong_binds_never_exceed_the_hash_cap() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let (_, d) = dir_with(|d| d);
+    d.add(&admin(), person("pp")).unwrap();
+    let d = Arc::new(d);
+    let cap = talaan_core::domain::password::gate_stats().max;
+    let peak = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let (peak, stop) = (peak.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let n = talaan_core::domain::password::gate_stats().in_flight;
+                peak.fetch_max(n, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+        })
+    };
+    let binds: Vec<_> = (0..(cap * 4).max(8))
+        .map(|i| {
+            let d = d.clone();
+            std::thread::spawn(move || {
+                let c = Client {
+                    ip: Some(std::net::IpAddr::from([
+                        10,
+                        8,
+                        (i / 250) as u8,
+                        (i % 250) as u8,
+                    ])),
+                    ..Client::default()
+                };
+                // Wrong password, or "busy" when the gate's queue or wait runs out: never more.
+                let r = d.bind(&c, "uid=pp,ou=people,dc=x", "wrong-password");
+                assert!(
+                    matches!(
+                        r,
+                        Err(DirError::InvalidCredentials | DirError::Throttled { .. })
+                    ),
+                    "{r:?}"
+                );
+            })
+        })
+        .collect();
+    binds.into_iter().for_each(|t| t.join().unwrap());
+    stop.store(true, Ordering::Relaxed);
+    watcher.join().unwrap();
+    let p = peak.load(Ordering::Relaxed);
+    assert!(p <= cap, "{p} checks ran at once, cap {cap}");
+}
+
+#[test]
+fn self_service_passwords_can_be_turned_off() {
+    // Without the built-in rules (keep_defaults = false), only an explicit rule lets users change
+    // their own password: here only reading is allowed, so a kiosk account can't, even with the
+    // right current password.
+    let rules = vec![AclRule::new("", "users", &["read"], None).unwrap()];
+    let (_, d) = dir_with(|d| d.with_acl(rules, false));
+    let c = Client::default();
+    d.add(&admin(), person("kiosk")).unwrap();
+    let k = d
+        .bind(&c, "uid=kiosk,ou=people,dc=x", "kiosk-password")
+        .unwrap();
+    assert_eq!(
+        d.password_modify(
+            &c,
+            &k,
+            Some("uid=kiosk,ou=people,dc=x"),
+            Some("kiosk-password"),
+            Some("new-kiosk-pw-1")
+        ),
+        Err(DirError::InsufficientAccess)
+    );
+    assert!(
+        d.bind(&c, "uid=kiosk,ou=people,dc=x", "kiosk-password")
+            .is_ok()
+    );
+    // The admin still can.
+    d.password_modify(
+        &c,
+        &admin(),
+        Some("uid=kiosk,ou=people,dc=x"),
+        None,
+        Some("new-kiosk-pw-1"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn search_limits_are_off_by_default_and_bound_the_work_when_on() {
+    // 0.4.x: off unless set (a sync that silently got part of the users would be worse).
+    assert_eq!(
+        (
+            SearchLimits::default().max_entries,
+            SearchLimits::default().max_paged_entries
+        ),
+        (0, 0)
+    );
+    assert_eq!(SearchLimits::recommended().max_entries, 5_000);
+    let (_, d) = dir_with(|d| d);
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("w0")).unwrap();
+    for i in 0..20 {
+        d.add(
+            &a,
+            Entry::new(format!("cn=w{i},ou=groups,dc=x"))
+                .with("objectClass", &["groupOfNames"])
+                .with("member", &["uid=w0,ou=people,dc=x"]),
+        )
+        .unwrap();
+    }
+    let u = d.bind(&c, "uid=w0,ou=people,dc=x", "w0-password").unwrap();
+    let groups = Filter::Equal("objectClass".into(), "groupOfNames".into());
+    let (all, _, end) = d
+        .search_bounded(&u, "dc=x", Scope::Sub, &groups, &[], None, false, false)
+        .unwrap();
+    assert_eq!(
+        (all.len(), end),
+        (20, SearchEnd::Complete),
+        "no limits by default"
+    );
+    // On: the result is cut at the limit (the search stops collecting one past it).
+    let limited = SearchLimits {
+        max_entries: 4,
+        ..SearchLimits::recommended()
+    };
+    let (_, d2) = dir_with(|d| d.with_search_limits(limited));
+    d2.add(&a, person("w0")).unwrap();
+    for i in 0..20 {
+        d2.add(
+            &a,
+            Entry::new(format!("cn=w{i},ou=groups,dc=x"))
+                .with("objectClass", &["groupOfNames"])
+                .with("member", &["uid=w0,ou=people,dc=x"]),
+        )
+        .unwrap();
+    }
+    let u = d2.bind(&c, "uid=w0,ou=people,dc=x", "w0-password").unwrap();
+    let (cut, _, end) = d2
+        .search_bounded(&u, "dc=x", Scope::Sub, &groups, &[], None, false, false)
+        .unwrap();
+    assert_eq!((cut.len(), end), (4, SearchEnd::SizeLimit));
 }
 
 #[test]

@@ -29,3 +29,10 @@ legacy-hashes = ["dep:sha1", "dep:sha2", "dep:pbkdf2", "dep:sha-crypt", "dep:bcr
 
 [dev-dependencies]
 serde_json = "1.0.154"
+
+# Tests hash many passwords: unoptimized Argon2 takes seconds per check, long enough to trip
+# the password-check gate's 2 s wait when tests run in parallel. Only for building this crate.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
