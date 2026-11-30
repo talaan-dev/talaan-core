@@ -1145,7 +1145,14 @@ fn computed_operational_attributes() {
 }
 
 fn nested_world(nested: bool, rules: Vec<AclRule>) -> Directory {
-    let (_, d) = dir_with(|d| d.with_nested_groups(nested).with_acl(rules, true));
+    nested_world_acl(nested, rules, true)
+}
+
+fn nested_world_acl(nested: bool, rules: Vec<AclRule>, keep_default_rules: bool) -> Directory {
+    let (_, d) = dir_with(|d| {
+        d.with_nested_groups(nested)
+            .with_acl(rules, keep_default_rules)
+    });
     let a = admin();
     d.add(&a, person("ann")).unwrap();
     d.add(&a, person("bob")).unwrap();
@@ -1427,5 +1434,60 @@ fn a_build_without_legacy_hashes_keeps_good_hashes() {
         ),
         Err(DirError::InvalidCredentials),
         "this build cannot verify it"
+    );
+}
+
+#[test]
+fn member_of_lists_only_groups_the_reader_may_see() {
+    let rules = vec![
+        AclRule::new("ou=people,dc=x", "users", &["read"], None).unwrap(),
+        AclRule::new("cn=devs,ou=groups,dc=x", "users", &["read"], None).unwrap(),
+        AclRule::new("cn=staff,ou=groups,dc=x", "users", &["read"], None).unwrap(),
+    ];
+    let d = nested_world_acl(true, rules, false);
+    let ann = Principal::User("uid=ann,ou=people,dc=x".into());
+    let mut got = search_one(&d, &ann, "uid=ann,ou=people,dc=x", &["memberOf"])
+        .get("memberOf")
+        .unwrap()
+        .to_vec();
+    got.sort();
+    assert_eq!(
+        got,
+        ["cn=devs,ou=groups,dc=x", "cn=staff,ou=groups,dc=x"],
+        "cn=everyone is hidden from ann, so it is not listed (nested path included)"
+    );
+    let f = talaan_core::domain::filter::parse("(memberOf=cn=everyone,ou=groups,dc=x)").unwrap();
+    assert!(
+        d.search(&ann, "ou=people,dc=x", Scope::Sub, &f, &[], None)
+            .unwrap()
+            .is_empty(),
+        "a filter cannot probe a hidden group"
+    );
+    let head = d.store().head().unwrap();
+    let past = d
+        .search(
+            &ann,
+            "ou=people,dc=x",
+            Scope::Sub,
+            &f,
+            &[],
+            Some(talaan_core::AsOf::Seq(head)),
+        )
+        .unwrap();
+    assert!(past.is_empty(), "time travel uses the same check");
+    let a = admin();
+    assert_eq!(
+        search_one(&d, &a, "uid=ann,ou=people,dc=x", &["memberOf"])
+            .get("memberOf")
+            .unwrap()
+            .len(),
+        3,
+        "the admin sees every group"
+    );
+    assert_eq!(
+        d.search(&a, "ou=people,dc=x", Scope::Sub, &f, &[], None)
+            .unwrap()
+            .len(),
+        1
     );
 }
