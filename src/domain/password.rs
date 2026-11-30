@@ -4,44 +4,175 @@ use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 const PREFIX: &str = "{ARGON2}";
 
-/// Argon2id needs ~19 MiB per call by design. Running at most one per CPU keeps memory
-/// bounded under a flood of binds, and costs no throughput: the work is CPU-bound.
+/// Argon2id needs ~19 MiB per call by design. At most `max` checks run at once (default: the
+/// number of CPUs, at most 4), which bounds memory under a flood of binds and costs no
+/// throughput: the work is CPU-bound. Callers beyond that wait up to `wait`, at most `queue` of
+/// them; the rest are refused at once ([`Busy`]), so a flood can't park every blocking thread.
 struct Gate {
     max: usize,
-    busy: Mutex<usize>,
+    wait: Duration,
+    queue: usize,
+    state: Mutex<GateState>,
     freed: Condvar,
 }
 
-impl Gate {
-    const fn new(max: usize) -> Self {
+#[derive(Default)]
+struct GateState {
+    busy: usize,
+    waiting: usize,
+}
+
+/// The password-check gate was full: answer "busy, try again" (LDAP 51, HTTP 429).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Busy;
+
+/// Limits for [`configure_gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateLimits {
+    /// Checks running at once; 0 = the default (CPUs, at most 4).
+    pub max_concurrent: usize,
+    /// How long a check may wait for a free slot.
+    pub wait: Duration,
+    /// How many checks may wait at once.
+    pub queue: usize,
+}
+
+impl Default for GateLimits {
+    fn default() -> Self {
         Self {
-            max,
-            busy: Mutex::new(0),
+            max_concurrent: 0,
+            wait: Duration::from_secs(2),
+            queue: 64,
+        }
+    }
+}
+
+/// Counters for metrics: checks that had to wait, timed out waiting, or were refused with the
+/// queue full, and how many run right now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GateStats {
+    pub max: usize,
+    pub in_flight: usize,
+    pub waited: u64,
+    pub timed_out: u64,
+    pub rejected: u64,
+}
+
+static WAITED: AtomicU64 = AtomicU64::new(0);
+static TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+static REJECTED: AtomicU64 = AtomicU64::new(0);
+
+/// Releases the slot when dropped, also when the check panics.
+struct Permit<'a>(&'a Gate);
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.lock().busy -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+impl Gate {
+    fn new(l: GateLimits) -> Self {
+        let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+        Self {
+            max: if l.max_concurrent == 0 {
+                cpus.min(4)
+            } else {
+                l.max_concurrent
+            },
+            wait: l.wait,
+            queue: l.queue,
+            state: Mutex::new(GateState::default()),
             freed: Condvar::new(),
         }
     }
 
-    fn run<T>(&self, f: impl FnOnce() -> T) -> T {
-        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
-        while *busy >= self.max.max(1) {
-            busy = self.freed.wait(busy).unwrap_or_else(|e| e.into_inner());
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A slot, waiting at most `self.wait` (or forever with `None`).
+    fn acquire(&self, bounded: bool) -> Result<Permit<'_>, Busy> {
+        let mut st = self.lock();
+        if st.busy >= self.max {
+            if bounded && st.waiting >= self.queue {
+                REJECTED.fetch_add(1, Ordering::Relaxed);
+                return Err(Busy);
+            }
+            WAITED.fetch_add(1, Ordering::Relaxed);
+            st.waiting += 1;
+            let deadline = std::time::Instant::now() + self.wait;
+            while st.busy >= self.max {
+                if !bounded {
+                    st = self.freed.wait(st).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    st.waiting -= 1;
+                    TIMED_OUT.fetch_add(1, Ordering::Relaxed);
+                    return Err(Busy);
+                }
+                st = self
+                    .freed
+                    .wait_timeout(st, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            st.waiting -= 1;
         }
-        *busy += 1;
-        drop(busy);
-        let out = f();
-        *self.busy.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        self.freed.notify_one();
-        out
+        st.busy += 1;
+        Ok(Permit(self))
+    }
+
+    fn try_run<T>(&self, f: impl FnOnce() -> T) -> Result<T, Busy> {
+        let _permit = self.acquire(true)?;
+        Ok(f())
+    }
+
+    fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _permit = self
+            .acquire(false)
+            .expect("an unbounded wait always gets a slot");
+        f()
     }
 }
 
+static LIMITS: OnceLock<GateLimits> = OnceLock::new();
+
 fn gate() -> &'static Gate {
     static GATE: OnceLock<Gate> = OnceLock::new();
-    GATE.get_or_init(|| Gate::new(std::thread::available_parallelism().map_or(2, |n| n.get())))
+    GATE.get_or_init(|| Gate::new(LIMITS.get().copied().unwrap_or_default()))
+}
+
+/// Set the gate's limits. Call it once, before the first password is hashed or checked
+/// (before building a `Directory`); returns false when it is too late or already set.
+pub fn configure_gate(limits: GateLimits) -> bool {
+    LIMITS.set(limits).is_ok() && {
+        let g = gate();
+        g.wait == limits.wait
+            && g.queue == limits.queue
+            && (limits.max_concurrent == 0 || g.max == limits.max_concurrent)
+    }
+}
+
+/// The gate's counters (for metrics).
+pub fn gate_stats() -> GateStats {
+    let g = gate();
+    GateStats {
+        max: g.max,
+        in_flight: g.lock().busy,
+        waited: WAITED.load(Ordering::Relaxed),
+        timed_out: TIMED_OUT.load(Ordering::Relaxed),
+        rejected: REJECTED.load(Ordering::Relaxed),
+    }
 }
 
 /// A value that is already a hash and is stored as given (Talaan's own, or, with the
@@ -126,13 +257,64 @@ pub fn scheme(v: &str) -> Option<Scheme> {
     }
 }
 
-pub fn hash(plain: &str) -> String {
-    let phc = gate().run(|| {
-        Argon2::default()
-            .hash_password(plain.as_bytes())
-            .expect("argon2 with default params cannot fail")
-    });
+fn argon2_hash(plain: &str) -> String {
+    let phc = Argon2::default()
+        .hash_password(plain.as_bytes())
+        .expect("argon2 with default params cannot fail");
     format!("{PREFIX}{phc}")
+}
+
+/// Hash a new password, waiting as long as it takes for a slot.
+pub fn hash(plain: &str) -> String {
+    gate().run(|| argon2_hash(plain))
+}
+
+/// Hash a new password, or [`Busy`] when the gate stays full.
+pub fn try_hash(plain: &str) -> Result<String, Busy> {
+    gate().try_run(|| argon2_hash(plain))
+}
+
+fn check(plain: &str, stored: &str, run: impl FnOnce(&dyn Fn() -> bool) -> bool) -> bool {
+    let Some(phc) = stored.strip_prefix(PREFIX) else {
+        #[cfg(feature = "legacy-hashes")]
+        return run(&|| legacy::verify(plain.as_bytes(), stored));
+        #[cfg(not(feature = "legacy-hashes"))]
+        return false;
+    };
+    let Ok(h) = PasswordHash::new(phc) else {
+        return false;
+    };
+    run(&|| {
+        Argon2::default()
+            .verify_password(plain.as_bytes(), &h)
+            .is_ok()
+    })
+}
+
+/// Constant-time check against a stored value. Unknown schemes never verify.
+pub fn verify(plain: &str, stored: &str) -> bool {
+    check(plain, stored, |f| gate().run(f))
+}
+
+/// [`verify`], or [`Busy`] when the gate stays full.
+pub fn try_verify(plain: &str, stored: &str) -> Result<bool, Busy> {
+    let mut busy = false;
+    let ok = check(plain, stored, |f| match gate().try_run(f) {
+        Ok(v) => v,
+        Err(Busy) => {
+            busy = true;
+            false
+        }
+    });
+    if busy { Err(Busy) } else { Ok(ok) }
+}
+
+/// Spend what a real check costs, for a login whose account doesn't exist or has no password,
+/// so the answer's timing doesn't tell whether the account exists. Never verifies.
+pub fn try_verify_dummy(plain: &str) -> Result<(), Busy> {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    let stored = DUMMY.get_or_init(|| argon2_hash("talaan: no such account"));
+    try_verify(plain, stored).map(|_| ())
 }
 
 /// A fingerprint of `plain` that is the same on every process and member (fixed salt) and
@@ -147,25 +329,6 @@ pub fn epoch(plain: &str) -> String {
             .expect("argon2 with default params and a 15-byte salt cannot fail")
     });
     out.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Constant-time check against a stored value. Unknown schemes never verify.
-pub fn verify(plain: &str, stored: &str) -> bool {
-    let Some(phc) = stored.strip_prefix(PREFIX) else {
-        #[cfg(feature = "legacy-hashes")]
-        return gate().run(|| legacy::verify(plain.as_bytes(), stored));
-        #[cfg(not(feature = "legacy-hashes"))]
-        return false;
-    };
-    PasswordHash::new(phc)
-        .map(|h| {
-            gate().run(|| {
-                Argon2::default()
-                    .verify_password(plain.as_bytes(), &h)
-                    .is_ok()
-            })
-        })
-        .unwrap_or(false)
 }
 
 /// Verification of hashes made by other directories (feature `legacy-hashes`).
@@ -327,26 +490,96 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    fn leaked(max: usize, wait_ms: u64, queue: usize) -> &'static Gate {
+        Box::leak(Box::new(Gate::new(GateLimits {
+            max_concurrent: max,
+            wait: Duration::from_millis(wait_ms),
+            queue,
+        })))
+    }
+
     #[test]
     fn gate_caps_concurrency() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        static G: Gate = Gate::new(2);
+        let g = leaked(2, 5_000, 64);
         static NOW: AtomicUsize = AtomicUsize::new(0);
         static PEAK: AtomicUsize = AtomicUsize::new(0);
         let threads: Vec<_> = (0..8)
             .map(|_| {
-                std::thread::spawn(|| {
-                    G.run(|| {
+                std::thread::spawn(move || {
+                    g.try_run(|| {
                         let n = NOW.fetch_add(1, SeqCst) + 1;
                         PEAK.fetch_max(n, SeqCst);
-                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        std::thread::sleep(Duration::from_millis(20));
                         NOW.fetch_sub(1, SeqCst);
                     })
+                    .unwrap()
                 })
             })
             .collect();
         threads.into_iter().for_each(|t| t.join().unwrap());
         assert_eq!(PEAK.load(SeqCst), 2);
+        assert_eq!(g.lock().busy, 0);
+    }
+
+    #[test]
+    fn gate_refuses_when_the_wait_or_the_queue_runs_out() {
+        let g = leaked(1, 100, 1);
+        let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let holder = std::thread::spawn(move || {
+            g.try_run(|| {
+                held.0.send(()).unwrap();
+                release.1.recv().unwrap();
+            })
+        });
+        held.1.recv().unwrap();
+        let timed_out = TIMED_OUT.load(Ordering::Relaxed);
+        // One waiter fits the queue and times out after 100 ms ...
+        let waiter = std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            (g.try_run(|| ()), t.elapsed())
+        });
+        while g.lock().waiting == 0 {
+            std::thread::yield_now();
+        }
+        // ... while a second caller finds the queue full and is refused at once.
+        let t = std::time::Instant::now();
+        assert_eq!(g.try_run(|| ()), Err(Busy));
+        assert!(
+            t.elapsed() < Duration::from_millis(50),
+            "refused without waiting"
+        );
+        let (r, waited) = waiter.join().unwrap();
+        assert_eq!(r, Err(Busy));
+        assert!(
+            waited >= Duration::from_millis(100),
+            "waited the full {waited:?}"
+        );
+        assert!(TIMED_OUT.load(Ordering::Relaxed) > timed_out);
+        release.0.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        assert_eq!(g.try_run(|| 7), Ok(7), "free again");
+        let st = g.lock();
+        assert_eq!((st.busy, st.waiting), (0, 0));
+    }
+
+    #[test]
+    fn a_panic_inside_a_check_gives_its_slot_back() {
+        let g = leaked(1, 100, 4);
+        for _ in 0..3 {
+            let r = std::panic::catch_unwind(|| g.run(|| panic!("boom")));
+            assert!(r.is_err());
+        }
+        assert_eq!(g.lock().busy, 0);
+        assert_eq!(g.try_run(|| 1), Ok(1));
+    }
+
+    #[test]
+    fn dummy_check_never_verifies_and_costs_a_real_check() {
+        assert_eq!(try_verify_dummy("anything"), Ok(()));
+        let h = hash("right");
+        assert_eq!(try_verify("right", &h), Ok(true));
+        assert_eq!(try_verify("wrong", &h), Ok(false));
     }
 
     #[test]

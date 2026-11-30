@@ -196,6 +196,61 @@ pub struct Directory {
     /// The newest sequence number seen, and a signal when it moves (long-poll readers).
     head_seen: Mutex<u64>,
     advanced: Condvar,
+    /// Bounds on what one search by a non-admin may return or cost.
+    search_limits: SearchLimits,
+}
+
+/// Bounds on one search by anyone but the directory admin and `exempt` (0 = no bound). Every
+/// logged-in user may read the tree by default, so without them one account could make the
+/// server collect and send every entry, again for each page of a paged search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchLimits {
+    /// Entries one search returns; past it, the first ones and "size limit exceeded".
+    pub max_entries: usize,
+    /// Entries a paged search returns in all; past it, the first ones and "size limit exceeded".
+    pub max_paged_entries: usize,
+    /// How long one search may run; past it, what was found and "time limit exceeded".
+    pub time_limit_ms: u64,
+    /// Not bounded: these DNs, and members of these groups (service accounts that read the
+    /// whole tree, e.g. Keycloak, Authentik, SSSD).
+    pub exempt: Vec<String>,
+}
+
+/// Off by default in 0.4.x (every bound 0): a sync account that silently got part of the users
+/// would be worse than no limit. Recommended: 5000 / 50000 / 10 s, with sync accounts in
+/// `exempt` ([`SearchLimits::recommended`]).
+impl Default for SearchLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 0,
+            max_paged_entries: 0,
+            time_limit_ms: 0,
+            exempt: vec![],
+        }
+    }
+}
+
+impl SearchLimits {
+    /// 5,000 entries per search, 50,000 for a paged one, 10 s.
+    pub fn recommended() -> Self {
+        Self {
+            max_entries: 5_000,
+            max_paged_entries: 50_000,
+            time_limit_ms: 10_000,
+            exempt: vec![],
+        }
+    }
+}
+
+/// How a bounded search ended (see [`Directory::search_bounded`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchEnd {
+    /// Every match was returned.
+    Complete,
+    /// Cut at the size limit (LDAP sizeLimitExceeded, 4).
+    SizeLimit,
+    /// Cut at the time limit (LDAP timeLimitExceeded, 3).
+    TimeLimit,
 }
 
 fn now_ms() -> u64 {
@@ -224,16 +279,19 @@ fn is_operational(name: &str) -> bool {
 /// store a value that is already a hash; anyone else's value is hashed as the password it is,
 /// so nobody can plant a weak or hostile hash. A recognised hash this build cannot verify is
 /// replaced by an unusable marker, so no clear text or weak hash is kept.
-fn hash_passwords(values: Vec<String>, admin: bool) -> Vec<String> {
+fn hash_passwords(values: Vec<String>, admin: bool) -> Result<Vec<String>, DirError> {
     values
         .into_iter()
         .map(|v| match password::scheme(&v) {
             // Good, maybe not verifiable by this build: kept byte for byte, so a build with
             // `legacy-hashes` can still log the user in later.
-            Some(s) if admin && s.verifiable => v,
-            Some(s) if admin => format!("{{UNSUPPORTED}}{}", s.name),
-            _ if admin && password::is_hashed(&v) => v,
-            _ => password::hash(&v),
+            Some(s) if admin && s.verifiable => Ok(v),
+            Some(s) if admin => Ok(format!("{{UNSUPPORTED}}{}", s.name)),
+            _ if admin && password::is_hashed(&v) => Ok(v),
+            _ => password::try_hash(&v).map_err(|_| DirError::Throttled {
+                reason: "too many password checks at once; try again".into(),
+                retry_ms: 1000,
+            }),
         })
         .collect()
 }
@@ -346,6 +404,7 @@ impl Directory {
             write: Mutex::new(()),
             clock: now_ms,
             policy,
+            search_limits: SearchLimits::default(),
             schema: true,
             nested_groups: false,
             group_cache: Mutex::new(std::collections::HashMap::new()),
@@ -384,6 +443,31 @@ impl Directory {
             }
         }
         Ok(self)
+    }
+
+    /// Bounds on searches by anyone but the directory admin.
+    /// Exempt DNs that don't parse are ignored.
+    pub fn with_search_limits(mut self, mut limits: SearchLimits) -> Self {
+        limits.exempt = limits
+            .exempt
+            .iter()
+            .filter_map(|d| dn::normalize(d).ok())
+            .collect();
+        self.search_limits = limits;
+        self
+    }
+
+    /// Searches by `who` are not bounded: the admin, and `exempt` DNs or their group members.
+    fn search_exempt(&self, who: &Principal) -> bool {
+        match who {
+            Principal::Admin(_) => true,
+            Principal::Anonymous => false,
+            Principal::User(me) => self
+                .search_limits
+                .exempt
+                .iter()
+                .any(|x| x == me || self.is_member(x, me)),
+        }
     }
 
     /// Access rules. With `keep_defaults`, Talaan's built-in rules (users read, users change
@@ -672,25 +756,47 @@ impl Directory {
                     retry_ms,
                 }
             })?;
+        // A full password-check gate answers "busy" (LDAP 51, HTTP 429), not a failed login.
+        let busy = |_| {
+            self.observer.throttled("bind", "hash_busy");
+            DirError::Throttled {
+                reason: "too many logins at once; try again".into(),
+                retry_ms: 1000,
+            }
+        };
         let ok = if norm == self.admin_dn {
-            password::verify(pw, &self.admin_hash).then(|| Principal::Admin(norm.clone()))
+            password::try_verify(pw, &self.admin_hash)
+                .map_err(busy)?
+                .then(|| Principal::Admin(norm.clone()))
         } else {
-            self.store
-                .get(&norm)?
-                .filter(|e| {
-                    // Locked cluster-wide by the primary until a time: refuse even a right password.
-                    if e.first(LOCKED_UNTIL)
-                        .is_some_and(|u| u > generalized_time(now).as_str())
-                    {
-                        return false;
+            let entry = self.store.get(&norm)?;
+            let hashes = entry
+                .as_ref()
+                .and_then(|e| e.get("userPassword"))
+                .map(<[String]>::to_vec)
+                .unwrap_or_default();
+            // Every attempt costs one real check, whether or not the account exists, is locked
+            // or has a password, so the answer's timing doesn't reveal any of that.
+            let mut matched = false;
+            if hashes.is_empty() {
+                password::try_verify_dummy(pw).map_err(busy)?;
+            } else {
+                for h in &hashes {
+                    if password::try_verify(pw, h).map_err(busy)? {
+                        matched = true;
+                        break;
                     }
-                    // A disabled account (OpenLDAP ppolicy's pwdAccountLockedTime) cannot log in;
-                    // it fails like a wrong password, so it does not reveal the account state.
-                    e.get("pwdAccountLockedTime").is_none()
-                        && e.get("userPassword")
-                            .is_some_and(|vs| vs.iter().any(|h| password::verify(pw, h)))
-                })
-                .map(|_| Principal::User(norm.clone()))
+                }
+            }
+            let usable = entry.as_ref().is_some_and(|e| {
+                // Locked cluster-wide by the primary until a time: refuse even a right password.
+                // A disabled account (OpenLDAP ppolicy's pwdAccountLockedTime) cannot log in; it
+                // fails like a wrong password, so it does not reveal the account state.
+                !e.first(LOCKED_UNTIL)
+                    .is_some_and(|u| u > generalized_time(now).as_str())
+                    && e.get("pwdAccountLockedTime").is_none()
+            });
+            (matched && usable).then(|| Principal::User(norm.clone()))
         };
         match ok {
             Some(p) => {
@@ -790,12 +896,18 @@ impl Directory {
         // The slow work (verify, Argon2) happens before taking the write lock.
         let Some(old) = e
             .get("userPassword")
-            .and_then(|vs| vs.iter().find(|h| legacy(h) && password::verify(pw, h)))
+            .and_then(|vs| {
+                vs.iter()
+                    .find(|h| legacy(h) && password::try_verify(pw, h) == Ok(true))
+            })
             .cloned()
         else {
             return;
         };
-        let new = password::hash(pw);
+        // Busy: left for the next login.
+        let Ok(new) = password::try_hash(pw) else {
+            return;
+        };
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         // Swap exactly that value, and only if nobody changed it meanwhile.
         let Ok(Some(mut e)) = self.store.get(dn) else {
@@ -1103,6 +1215,9 @@ impl Directory {
 
     /// Search, returning entries and the continuation references (RFC 3296) of subtrees held
     /// by other servers. With `manage_dsa_it`, referral entries are returned as plain entries.
+    ///
+    /// A search cut by [`SearchLimits`] is an error here, so a caller never shows a partial list
+    /// as complete; [`Directory::search_bounded`] returns the partial result and how it ended.
     #[allow(clippy::too_many_arguments)]
     pub fn search_refs(
         &self,
@@ -1114,6 +1229,42 @@ impl Directory {
         as_of: Option<AsOf>,
         manage_dsa_it: bool,
     ) -> Result<(Vec<Entry>, Vec<String>), DirError> {
+        let (entries, refs, end) =
+            self.search_bounded(who, base, scope, filter, attrs, as_of, manage_dsa_it, false)?;
+        match end {
+            SearchEnd::Complete => Ok((entries, refs)),
+            SearchEnd::SizeLimit => Err(DirError::Unwilling(format!(
+                "more than {} entries match: narrow the search, page through it, or ask an \
+                 administrator to exempt this account (limits.exempt)",
+                self.search_limits.max_entries
+            ))),
+            SearchEnd::TimeLimit => Err(DirError::Unwilling(
+                "the search took too long: narrow it (a more specific filter or base)".into(),
+            )),
+        }
+    }
+
+    /// [`Directory::search_refs`] within [`SearchLimits`] (the admin and `exempt` are not
+    /// bounded). Returns the entries (at most the limit, or what was found in time), the
+    /// continuation references, and how the search ended. `paged`: the caller pages through the
+    /// whole result, which may then hold up to `max_paged_entries`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_bounded(
+        &self,
+        who: &Principal,
+        base: &str,
+        scope: Scope,
+        filter: &Filter,
+        attrs: &[String],
+        as_of: Option<AsOf>,
+        manage_dsa_it: bool,
+        paged: bool,
+    ) -> Result<(Vec<Entry>, Vec<String>, SearchEnd), DirError> {
+        let bounded = !self.search_exempt(who);
+        let lim = &self.search_limits;
+        let deadline = (bounded && lim.time_limit_ms > 0).then(|| {
+            std::time::Instant::now() + std::time::Duration::from_millis(lim.time_limit_ms)
+        });
         let base_norm = dn::normalize(base)?;
         let mut refs: Vec<String> = Vec::new();
         let mut referred: Vec<String> = Vec::new();
@@ -1133,15 +1284,35 @@ impl Directory {
                 }
             }
         }
-        let mut entries = self.search_inner(who, base, scope, filter, attrs, as_of)?;
+        let max = if paged {
+            lim.max_paged_entries
+        } else {
+            lim.max_entries
+        };
+        // Stop collecting one past the limit: the limit bounds the work, not only the answer.
+        let cap = (bounded && max > 0).then_some(max + 1);
+        let (mut entries, late) =
+            self.search_inner(who, base, scope, filter, attrs, as_of, deadline, cap)?;
         if !referred.is_empty() {
             entries.retain(|e| {
                 dn::normalize(&e.dn).is_ok_and(|d| !referred.iter().any(|r| dn::is_within(&d, r)))
             });
         }
-        Ok((entries, refs))
+        let mut end = if late {
+            SearchEnd::TimeLimit
+        } else {
+            SearchEnd::Complete
+        };
+        if bounded && max > 0 && entries.len() > max {
+            entries.truncate(max);
+            if end == SearchEnd::Complete {
+                end = SearchEnd::SizeLimit;
+            }
+        }
+        Ok((entries, refs, end))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_inner(
         &self,
         who: &Principal,
@@ -1150,21 +1321,27 @@ impl Directory {
         filter: &Filter,
         attrs: &[String],
         as_of: Option<AsOf>,
-    ) -> Result<Vec<Entry>, DirError> {
+        deadline: Option<std::time::Instant>,
+        cap: Option<usize>,
+    ) -> Result<(Vec<Entry>, bool), DirError> {
         let base = dn::normalize(base)?;
         if base.is_empty() && scope == Scope::Base {
             let dse = self.root_dse();
-            return Ok(if filter.matches(&dse) {
-                vec![select(&dse, attrs)]
-            } else {
-                vec![]
-            });
+            let hit = filter.matches(&dse);
+            return Ok((
+                if hit {
+                    vec![select(&dse, attrs)]
+                } else {
+                    vec![]
+                },
+                false,
+            ));
         }
         // The subschema entry: readable by anyone, like the root DSE; it has no children.
         if base == "cn=subschema" {
             let e = subschema::subschema();
             let hit = matches!(scope, Scope::Base | Scope::Sub) && filter.matches(&e);
-            return Ok(if hit { vec![select(&e, attrs)] } else { vec![] });
+            return Ok((if hit { vec![select(&e, attrs)] } else { vec![] }, false));
         }
         if *who == Principal::Anonymous && !self.acl.anonymous_may_read() {
             return Err(DirError::InsufficientAccess);
@@ -1213,9 +1390,23 @@ impl Directory {
             want("structuralObjectClass"),
             want("subschemaSubentry"),
         );
+        let mut late = false;
+        let mut full = false;
+        let mut kept = 0usize;
         let mut out: Vec<Entry> = candidates
             .into_iter()
-            .filter_map(|e| {
+            .enumerate()
+            .filter_map(|(i, e)| {
+                // Checked every 256 entries: the clock costs more than one match.
+                if full {
+                    return None;
+                }
+                if late
+                    || (i % 256 == 255 && deadline.is_some_and(|d| std::time::Instant::now() > d))
+                {
+                    late = true;
+                    return None;
+                }
                 let d = dn::normalize(&e.dn).ok()?;
                 if !dn::in_scope(&d, &base, scope) {
                     return None;
@@ -1249,11 +1440,16 @@ impl Directory {
                 if want_ssse {
                     e.set("subschemaSubentry", vec![subschema::SUBSCHEMA_DN.into()]);
                 }
-                filter.matches(&e).then(|| select(&e, attrs))
+                let hit = filter.matches(&e).then(|| select(&e, attrs));
+                if hit.is_some() {
+                    kept += 1;
+                    full = cap.is_some_and(|c| kept >= c);
+                }
+                hit
             })
             .collect();
         out.sort_by(|a, b| a.dn.len().cmp(&b.dn.len()).then_with(|| a.dn.cmp(&b.dn)));
-        Ok(out)
+        Ok((out, late))
     }
     /// Fill the computed `memberOf`: every group whose `member` or `uniqueMember` is `norm`
     /// (and, with nested groups on, every group that contains one of those), now or (with `at`)
@@ -1537,7 +1733,7 @@ impl Directory {
         if let Some(pw) = entry.get("userPassword").map(<[String]>::to_vec) {
             entry.set(
                 "userPassword",
-                hash_passwords(pw, matches!(who, Principal::Admin(_))),
+                hash_passwords(pw, matches!(who, Principal::Admin(_)))?,
             );
         }
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
@@ -1583,6 +1779,21 @@ impl Directory {
         self.ensure_writable()?;
         let norm = dn::normalize(target)?;
         self.ensure_not_referred(&norm)?;
+        // Your own password only through Password Modify (or the web UI), which check the
+        // current one: a plain modify (LDAP Modify, SCIM PATCH/PUT) would let anyone holding a
+        // session or token change it and lock you out.
+        if let Principal::User(me) = who
+            && *me == norm
+            && mods
+                .iter()
+                .any(|m| mod_attr(m).eq_ignore_ascii_case("userPassword"))
+        {
+            return Err(DirError::Unwilling(
+                "change your own password with the Password Modify operation (e.g. \
+                 `ldappasswd -A -S`) or the web UI: both check your current password"
+                    .into(),
+            ));
+        }
         for m in mods {
             let a = mod_attr(m);
             if is_operational(a) {
@@ -1603,13 +1814,13 @@ impl Directory {
                 Modification::Add(n, v) if n.eq_ignore_ascii_case("userpassword") => {
                     Modification::Add(
                         n.clone(),
-                        hash_passwords(v.clone(), matches!(who, Principal::Admin(_))),
+                        hash_passwords(v.clone(), matches!(who, Principal::Admin(_)))?,
                     )
                 }
                 Modification::Replace(n, v) if n.eq_ignore_ascii_case("userpassword") => {
                     Modification::Replace(
                         n.clone(),
-                        hash_passwords(v.clone(), matches!(who, Principal::Admin(_))),
+                        hash_passwords(v.clone(), matches!(who, Principal::Admin(_)))?,
                     )
                 }
                 other => other.clone(),
@@ -1898,10 +2109,17 @@ impl Directory {
         if *who == Principal::Anonymous {
             return Err(DirError::InsufficientAccess);
         }
-        if let Some(o) = old
-            && who.dn() == norm
-            && !matches!(who, Principal::Admin(_))
-        {
+        // Your own password: prove you know the current one, on every path (LDAP Password
+        // Modify, the web UI). A wrong one is a failed login: lockout and throttling apply. An
+        // access rule must allow it too (the built-in `self` rule does), so an operator can turn
+        // self-service off, e.g. for shared or kiosk accounts.
+        if who.dn() == norm && !matches!(who, Principal::Admin(_)) {
+            let Some(o) = old else {
+                return Err(DirError::Unwilling(
+                    "to change your own password, give the current one (e.g. `ldappasswd -A -S`)"
+                        .into(),
+                ));
+            };
             self.bind(c, &norm, o)?;
         }
         if !self.allows(who, Right::Write, &norm, Some("userPassword")) {
@@ -1911,6 +2129,11 @@ impl Directory {
         let pw = new
             .map(str::to_string)
             .or_else(|| generated.clone())
+            .unwrap_or_default();
+        // The write below runs as the admin, which would keep a value that looks like a hash
+        // as is: only the admin may store a hash, so anyone else's new password is hashed here.
+        let pw = hash_passwords(vec![pw], matches!(who, Principal::Admin(_)))?
+            .pop()
             .unwrap_or_default();
         self.modify(
             &Principal::Admin(who.dn().to_string()),

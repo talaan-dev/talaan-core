@@ -6,6 +6,41 @@ All notable changes to this project are documented here. The format follows
 
 ## [0.4.4] - Unreleased
 
+### Security
+- **Your own password needs the current one, on every path** (found by Franco and Louie; one policy, per Kyle): a
+  non-admin changing their own password through Password Modify must give the old one, which is checked like a bind
+  (a wrong one counts toward lockout and throttling), and an access rule must still allow it (the built-in `self`
+  rule does, so the default is unchanged; without it, e.g. `keep_default_rules = false`, self-service is off). A
+  plain modify of your own `userPassword` (LDAP Modify, SCIM PATCH/PUT) is refused whatever the rules say, and
+  points to Password Modify. Resetting someone else's password (admin, or a user with an access rule) is unchanged.
+- **Password Modify by a user always stores a new hash** (found by Franco; in every earlier release): it wrote as the
+  admin, so a new password that looked like a hash was kept as is, and a user (or a helpdesk role) could store a weak
+  legacy hash such as `{MD5}` or `{CRYPT}` instead of Argon2id. Only the admin may store a hash; anyone else's text
+  is hashed.
+- **Bind timing no longer tells whether an account exists** (found by Patrick): a bind to a missing account, one
+  without a password, or a locked or disabled one runs one Argon2id check too (against a fixed dummy hash).
+- **Password checks are bounded** (found by Patrick): at most `min(CPUs, 4)` run at once (19 MiB each); up to 64
+  more wait at most 2 s, and the rest are refused at once with "busy" (LDAP 51, HTTP 429), counted by
+  `Observer::throttled(.., "hash_busy")`. `password::configure_gate(GateLimits)` sets the limits before the first
+  check; `password::gate_stats()` gives waits, timeouts, refusals and checks in flight. A panic inside a check gives
+  its slot back. `password::try_hash` / `try_verify` are the bounded forms; `hash` / `verify` still wait.
+- **Searches by anyone but the admin can be bounded** (found by Patrick; opt-in in 0.4.x, per Kyle):
+  `Directory::with_search_limits(SearchLimits)`. Off by default (every bound 0), because a sync account that silently
+  got part of the users would be worse; `SearchLimits::recommended()` is 5,000 entries per search, 50,000 for a
+  paged search, 10 s, with sync accounts in `exempt` (DNs and groups). `Directory::search_bounded(.., paged)` returns
+  what was found and a `SearchEnd` (`Complete`, `SizeLimit`, `TimeLimit`), so LDAP answers with the entries up to the
+  limit and sizeLimitExceeded (4) / timeLimitExceeded (3). A bounded search stops collecting one past the limit, so
+  the limit bounds the work too. Paging still re-runs the search per page (a cursor is planned for 0.7.0).
+
+### Changed
+- A plain modify of **your own** `userPassword` (LDAP Modify, SCIM PATCH/PUT) is refused: use Password Modify
+  (`ldappasswd -A -S`) or the web UI, which check the current password.
+- Password Modify on your own DN without the current password is refused.
+- With search limits on, `Directory::search` / `search_refs` refuse a result cut by them (rather than return part of
+  it as if complete); `search_bounded` returns the part and says so.
+- A full password-check gate answers "busy" (`DirError::Throttled`: LDAP 51, HTTP 429) instead of making the
+  request wait without end.
+
 ### Added
 - `Directory::with_vendor_version(..)`: the server sets the root DSE's `vendorVersion` to its own version. It used to
   be this crate's version (0.4.3 on Talaan 0.5.0). The default is unchanged, so existing callers behave as before.

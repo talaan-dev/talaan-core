@@ -127,7 +127,8 @@ pub enum Visible {
 
 impl Acl {
     /// Talaan's built-in rules: logged-in users read everything (secrets are never returned
-    /// anyway) and may change their own password.
+    /// anyway) and may change their own password, through Password Modify with the current one
+    /// (a plain modify of your own `userPassword` is refused whatever the rules say).
     pub fn defaults() -> Vec<Rule> {
         vec![
             Rule::new("", "users", &["read"], None).expect("valid"),
@@ -237,6 +238,8 @@ mod tests {
             acl.visible(&ANON, "uid=b,ou=people,dc=x", &none),
             Visible::Nothing
         );
+        // Users may change their own password (with the current one, through Password Modify;
+        // Directory refuses a plain modify of it).
         assert!(acl.allows(&user(me), Right::Write, me, Some("userPassword"), &none));
         assert!(!acl.allows(&user(me), Right::Write, me, Some("mail"), &none));
         assert!(!acl.allows(
