@@ -7,13 +7,13 @@ change history. This crate holds the domain model (DNs, entries, RFC 4515 filter
 
 In 0.4: the `cn=Subschema` entry, computed operational attributes, optional nested groups (`with_nested_groups`), `memberOf` limited to groups the reader may see (0.4.1), and the `legacy-hashes` feature, which verifies password hashes migrated from OpenLDAP, 389-DS and FreeIPA and upgrades them to Argon2id at login.
 
-In 0.5: write forwarding in a cluster. With `Directory::with_forwarder`, a follower sends a write (`WriteOp`) to the leader through a `Forwarder` (talaan-raft provides one), the leader runs it with `apply_forwarded`, and the follower waits until it has applied the result, so a client sees its own write on any member.
+In 0.4.3: write forwarding in a cluster (additive; Talaan 0.5 uses it). With `Directory::with_forwarder`, a follower sends a write (`WriteOp`) to the leader through a `Forwarder` (talaan-raft provides one), the leader runs it with `apply_forwarded`, and the follower waits until it has applied the result, so a client sees its own write on any member.
 
 Docs: https://talaan-dev.github.io/docs/
 
 ```toml
 [dependencies]
-talaan-core = "0.5"
+talaan-core = "0.4"
 ```
 
 License: Apache-2.0
