@@ -2391,7 +2391,7 @@ fn only_the_admin_changes_lockout_whatever_the_rules_say() {
         AclRule::new(
             "",
             "dn:uid=mia,ou=people,dc=x",
-            &["read", "write", "add"],
+            &["read", "write", "add", "delete"],
             None,
         )
         .unwrap(),
@@ -2456,6 +2456,45 @@ fn only_the_admin_changes_lockout_whatever_the_rules_say() {
         Err(DirError::InsufficientAccess)
     );
     d.add(&mia, person("bob")).unwrap();
+    // Nor through a rename, which writes the new RDN's value into the entry.
+    assert_eq!(
+        d.rename(
+            &mia,
+            "uid=bob,ou=people,dc=x",
+            "pwdAccountLockedTime=20991231235959Z",
+            false,
+            None
+        ),
+        Err(DirError::InsufficientAccess)
+    );
+    d.rename(&mia, "uid=bob,ou=people,dc=x", "uid=rob", true, None)
+        .unwrap();
+    d.rename(&mia, "uid=rob,ou=people,dc=x", "uid=bob", true, None)
+        .unwrap();
+    // Server-kept attributes can't name an entry, for anyone.
+    assert!(matches!(
+        d.rename(&a, "uid=bob,ou=people,dc=x", "modifiersName=x", false, None),
+        Err(DirError::Unwilling(_))
+    ));
+    // The admin may; then a non-admin can't drop that value with delete_old_rdn.
+    d.rename(
+        &a,
+        "uid=bob,ou=people,dc=x",
+        "talaanLockedUntil=20991231235959Z",
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        d.rename(
+            &mia,
+            "talaanLockedUntil=20991231235959Z,ou=people,dc=x",
+            "uid=bob",
+            true,
+            None
+        ),
+        Err(DirError::InsufficientAccess)
+    );
     // The admin's rights still include them.
     assert!(d.rights(&a, ann).unwrap().write.allows("talaanLockedUntil"));
 }

@@ -2202,6 +2202,20 @@ impl Directory {
         {
             return Err(DirError::InsufficientAccess);
         }
+        // A rename writes the new RDN's value into the entry (and may delete the old one), so it
+        // follows modify's rules: server-kept attributes are nobody's, lockout is the admin's.
+        if is_operational(&new_attr) {
+            return Err(DirError::Unwilling(format!(
+                "{new_attr} is maintained by the server"
+            )));
+        }
+        let old_attr = dn::rdn(&entry.dn).map(|(a, _)| a);
+        if !matches!(who, Principal::Admin(_))
+            && (is_lockout(&new_attr)
+                || (delete_old_rdn && old_attr.is_some_and(|a| is_lockout(&a))))
+        {
+            return Err(DirError::InsufficientAccess);
+        }
         if new != old && self.store.get(&new)?.is_some() {
             return Err(DirError::AlreadyExists);
         }
