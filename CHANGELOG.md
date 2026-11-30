@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] (0.5.0)
+## [0.5.0] - 2026-11-30
 
 ### Added
 - **Write forwarding in a cluster:** `Directory::with_forwarder(Arc<dyn Forwarder>)`. A follower sends a write
