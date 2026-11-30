@@ -215,6 +215,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -239,6 +245,12 @@ checksum = "2044bdbade272ded4a1529324f4f30ca7b0c5b496541f2a9095bbd1c9d03cb06"
 dependencies = [
  "base64ct",
 ]
+
+[[package]]
+name = "memchr"
+version = "2.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "password-hash"
@@ -338,6 +350,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.154"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "sha-crypt"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -405,6 +430,7 @@ dependencies = [
  "humantime",
  "pbkdf2",
  "serde",
+ "serde_json",
  "sha-crypt",
  "sha1",
  "sha2",
@@ -504,3 +530,65 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[patch.unused]]
+name = "talaan-gateway"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-mcp"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-scim"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-replica"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-web"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-metrics"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-api"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-proxy"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-webhook"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-store-redb"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-raft"
+version = "0.4.1"
+
+[[patch.unused]]
+name = "talaan"
+version = "0.4.4"
+
+[[patch.unused]]
+name = "talaan-otel"
+version = "0.4.0"
+
+[[patch.unused]]
+name = "talaan-ldap"
+version = "0.4.0"

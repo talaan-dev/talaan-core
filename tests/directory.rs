@@ -1491,3 +1491,142 @@ fn member_of_lists_only_groups_the_reader_may_see() {
         1
     );
 }
+
+#[test]
+fn a_follower_forwards_writes_to_the_leader() {
+    use std::sync::OnceLock;
+    struct Toy {
+        members: OnceLock<Vec<Arc<Directory>>>,
+        leader: bool,
+    }
+    impl Consensus for Toy {
+        fn writable(&self) -> Result<(), DirError> {
+            if self.leader {
+                Ok(())
+            } else {
+                Err(DirError::Referral("ldap://leader".into()))
+            }
+        }
+        fn propose(&self, batch: Vec<PendingEvent>) -> Result<Vec<DirectoryEvent>, DirError> {
+            let m = self.members.get().unwrap();
+            m[1].apply_committed(batch.clone())?;
+            m[0].apply_committed(batch)
+        }
+    }
+    /// Runs the op on the leader, through JSON both ways, like the Raft port does.
+    struct ToLeader(OnceLock<Arc<Directory>>);
+    impl Forwarder for ToLeader {
+        fn forward(&self, who: &Principal, op: WriteOp) -> Result<(WriteResult, u64), DirError> {
+            let wire = serde_json::to_string(&(who, &op)).unwrap();
+            let (who, op): (Principal, WriteOp) = serde_json::from_str(&wire).unwrap();
+            let answer = self.0.get().unwrap().apply_forwarded(&who, op);
+            serde_json::from_str(&serde_json::to_string(&answer).unwrap()).unwrap()
+        }
+    }
+    let leader_toy = Arc::new(Toy {
+        members: OnceLock::new(),
+        leader: true,
+    });
+    let follower_toy = Arc::new(Toy {
+        members: OnceLock::new(),
+        leader: false,
+    });
+    let fwd = Arc::new(ToLeader(OnceLock::new()));
+    let mk = |toy: Arc<Toy>| {
+        let store = Arc::new(MemStore::default());
+        let d = Directory::new(store.clone(), vec![], "dc=x", "cn=admin,dc=x", ADMIN_PW)
+            .unwrap()
+            .with_consensus(toy);
+        (store, d)
+    };
+    let (ls, leader) = mk(leader_toy.clone());
+    let leader = Arc::new(leader);
+    let (fs, plain_follower) = mk(follower_toy.clone());
+    let follower = Arc::new(plain_follower.with_forwarder(fwd.clone()));
+    fwd.0.set(leader.clone()).ok().unwrap();
+    leader_toy
+        .members
+        .set(vec![leader.clone(), follower.clone()])
+        .ok()
+        .unwrap();
+    follower_toy
+        .members
+        .set(vec![follower.clone(), leader.clone()])
+        .ok()
+        .unwrap();
+    leader.bootstrap(&["dc=x".into()]).unwrap();
+
+    // Every kind of write, sent to the follower, runs once on the leader and is visible here.
+    let before = ls.head().unwrap();
+    let ev = follower.add(&admin(), person("fwd")).unwrap();
+    assert_eq!(ev.dn, "uid=fwd,ou=people,dc=x");
+    follower
+        .modify(
+            &admin(),
+            "uid=fwd,ou=people,dc=x",
+            &[Modification::Replace("mail".into(), vec!["f@x".into()])],
+        )
+        .unwrap();
+    let pw = follower
+        .password_modify(
+            &Client::default(),
+            &admin(),
+            Some("uid=fwd,ou=people,dc=x"),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        pw.is_some(),
+        "a generated password comes back from the leader"
+    );
+    let moved = follower
+        .rename(&admin(), "uid=fwd,ou=people,dc=x", "uid=fwd2", true, None)
+        .unwrap();
+    assert_eq!(moved[0].dn, "uid=fwd2,ou=people,dc=x");
+    follower
+        .delete(&admin(), "uid=fwd2,ou=people,dc=x")
+        .unwrap();
+    assert_eq!(ls.head().unwrap(), fs.head().unwrap(), "same log on both");
+    assert_eq!(
+        ls.head().unwrap() - before,
+        5,
+        "each write applied exactly once"
+    );
+    assert!(
+        follower
+            .add(&Principal::Anonymous, person("nope"))
+            .is_err_and(|e| e == DirError::InsufficientAccess),
+        "the leader's access rules decide"
+    );
+
+    // The leader never forwards again: a forwarded op that reaches a follower is a referral.
+    let again = follower.apply_forwarded(
+        &admin(),
+        WriteOp::Delete {
+            dn: "uid=x,ou=people,dc=x".into(),
+        },
+    );
+    assert!(matches!(again, Err(DirError::Referral(_))), "{again:?}");
+
+    // Without a forwarder, a follower still refers.
+    assert!(matches!(
+        plain_follower_referral(&follower_toy),
+        Err(DirError::Referral(_))
+    ));
+}
+
+fn plain_follower_referral(
+    toy: &Arc<impl Consensus + 'static>,
+) -> Result<DirectoryEvent, DirError> {
+    let d = Directory::new(
+        Arc::new(MemStore::default()),
+        vec![],
+        "dc=x",
+        "cn=admin,dc=x",
+        ADMIN_PW,
+    )
+    .unwrap()
+    .with_consensus(toy.clone());
+    d.add(&admin(), person("nope"))
+}

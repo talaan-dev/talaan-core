@@ -1,5 +1,6 @@
 //! Directory use cases. Every protocol adapter (LDAP, SCIM, HTTP) goes through here.
 
+use super::forward::{Forwarder, WriteOp, WriteResult};
 use super::ports::{
     Consensus, EntryStore, EventSink, FailureReporter, NoObserver, Observer, StoreError,
 };
@@ -40,7 +41,7 @@ const DN_REFERENCES: &[&str] = &[
     "secretary",
 ];
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Principal {
     Anonymous,
     Admin(String),
@@ -57,7 +58,7 @@ impl Principal {
 }
 
 /// Where a request comes from, for throttling and lockout.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Client {
     pub ip: Option<IpAddr>,
     /// The connection is encrypted (LDAPS or after StartTLS).
@@ -84,7 +85,7 @@ impl AsOf {
     }
 }
 
-#[derive(Debug, Clone, thiserror::Error, PartialEq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DirError {
     #[error("no such object")]
     NoSuchObject,
@@ -178,6 +179,8 @@ pub struct Directory {
     clock: fn() -> u64,
     policy: BindPolicy,
     consensus: Option<Arc<dyn Consensus>>,
+    /// In a cluster: send writes that reach a follower to the leader (see `with_forwarder`).
+    forwarder: Option<Arc<dyn Forwarder>>,
     /// Enforce schema rules (required attributes, value syntax) on writes.
     schema: bool,
     /// memberOf and access rules follow groups that are members of groups.
@@ -341,6 +344,7 @@ impl Directory {
             nested_groups: false,
             group_cache: Mutex::new(std::collections::HashMap::new()),
             consensus: None,
+            forwarder: None,
             failure_reporter: None,
             head_seen: Mutex::new(0),
             advanced: Condvar::new(),
@@ -467,6 +471,80 @@ impl Directory {
             Some(c) => c.writable(),
             None => Ok(()),
         }
+    }
+
+    /// On a follower, send writes to the leader instead of answering with a referral. The
+    /// forwarder is called from the caller's (blocking) thread, like every other write.
+    pub fn with_forwarder(mut self, f: Arc<dyn Forwarder>) -> Self {
+        self.forwarder = Some(f);
+        self
+    }
+
+    /// Some(result) when this member is a cluster follower with a forwarder: the leader ran the
+    /// write. Then wait (up to 2 s) until this member has applied it, so a client that reads back
+    /// here sees its own write. None: run the write here (we lead, or forwarding is off, or a
+    /// read-only replica, whose referral the normal path returns).
+    fn forward_if_follower(
+        &self,
+        who: &Principal,
+        op: impl FnOnce() -> WriteOp,
+    ) -> Result<Option<WriteResult>, DirError> {
+        let Some(f) = &self.forwarder else {
+            return Ok(None);
+        };
+        if self.read_only.is_some() {
+            return Ok(None);
+        }
+        let Err(DirError::Referral(_)) = self.ensure_writable() else {
+            return Ok(None);
+        };
+        let (res, seq) = f.forward(who, op())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while self.store.head().unwrap_or(0) < seq && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(Some(res))
+    }
+
+    /// Leader side of forwarding: run a write a follower forwarded, as `who`, with the same checks
+    /// as a local one. Never forwards again: on a member that isn't the leader (any more) it
+    /// returns the referral, which the follower treats as "not applied, ask the leader".
+    /// Returns the result and this store's head after the write (the follower waits for it).
+    pub fn apply_forwarded(
+        &self,
+        who: &Principal,
+        op: WriteOp,
+    ) -> Result<(WriteResult, u64), DirError> {
+        let res = match op {
+            WriteOp::Add { entry } => WriteResult::Event(self.add_unchecked(who, entry, false)?),
+            WriteOp::Modify { dn, mods } => WriteResult::Event(self.modify_here(who, &dn, &mods)?),
+            WriteOp::Delete { dn } => WriteResult::Events(self.delete_here(who, &dn)?),
+            WriteOp::Rename {
+                dn,
+                new_rdn,
+                delete_old_rdn,
+                new_superior,
+            } => WriteResult::Events(self.rename_here(
+                who,
+                &dn,
+                &new_rdn,
+                delete_old_rdn,
+                new_superior.as_deref(),
+            )?),
+            WriteOp::PasswordModify {
+                client,
+                target,
+                old,
+                new,
+            } => WriteResult::Password(self.password_modify_here(
+                &client,
+                who,
+                target.as_deref(),
+                old.as_deref(),
+                new.as_deref(),
+            )?),
+        };
+        Ok((res, self.store.head()?))
     }
 
     /// Route every write through a consensus layer (a Raft cluster).
@@ -1378,6 +1456,11 @@ impl Directory {
     }
 
     pub fn add(&self, who: &Principal, entry: Entry) -> Result<DirectoryEvent, DirError> {
+        if let Some(r) = self.forward_if_follower(who, || WriteOp::Add {
+            entry: entry.clone(),
+        })? {
+            return r.event();
+        }
         self.add_unchecked(who, entry, false)
     }
 
@@ -1443,6 +1526,21 @@ impl Directory {
     }
 
     pub fn modify(
+        &self,
+        who: &Principal,
+        target: &str,
+        mods: &[Modification],
+    ) -> Result<DirectoryEvent, DirError> {
+        if let Some(r) = self.forward_if_follower(who, || WriteOp::Modify {
+            dn: target.to_string(),
+            mods: mods.to_vec(),
+        })? {
+            return r.event();
+        }
+        self.modify_here(who, target, mods)
+    }
+
+    fn modify_here(
         &self,
         who: &Principal,
         target: &str,
@@ -1560,6 +1658,15 @@ impl Directory {
 
     /// Delete a leaf entry, and remove references to it from groups (referential integrity).
     pub fn delete(&self, who: &Principal, target: &str) -> Result<Vec<DirectoryEvent>, DirError> {
+        if let Some(r) = self.forward_if_follower(who, || WriteOp::Delete {
+            dn: target.to_string(),
+        })? {
+            return r.events();
+        }
+        self.delete_here(who, target)
+    }
+
+    fn delete_here(&self, who: &Principal, target: &str) -> Result<Vec<DirectoryEvent>, DirError> {
         self.ensure_writable()?;
         let norm = dn::normalize(target)?;
         self.ensure_not_referred(&norm)?;
@@ -1581,6 +1688,25 @@ impl Directory {
     /// Rename or move an entry and everything below it (LDAP modrdn, RFC 4511 §4.9).
     /// References in other entries follow. All changes commit in one transaction.
     pub fn rename(
+        &self,
+        who: &Principal,
+        target: &str,
+        new_rdn: &str,
+        delete_old_rdn: bool,
+        new_superior: Option<&str>,
+    ) -> Result<Vec<DirectoryEvent>, DirError> {
+        if let Some(r) = self.forward_if_follower(who, || WriteOp::Rename {
+            dn: target.to_string(),
+            new_rdn: new_rdn.to_string(),
+            delete_old_rdn,
+            new_superior: new_superior.map(str::to_string),
+        })? {
+            return r.events();
+        }
+        self.rename_here(who, target, new_rdn, delete_old_rdn, new_superior)
+    }
+
+    fn rename_here(
         &self,
         who: &Principal,
         target: &str,
@@ -1701,6 +1827,25 @@ impl Directory {
     /// password is generated and returned. Users changing their own password must give `old`
     /// unless an access rule lets them write it outright.
     pub fn password_modify(
+        &self,
+        c: &Client,
+        who: &Principal,
+        target: Option<&str>,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> Result<Option<String>, DirError> {
+        if let Some(r) = self.forward_if_follower(who, || WriteOp::PasswordModify {
+            client: *c,
+            target: target.map(str::to_string),
+            old: old.map(str::to_string),
+            new: new.map(str::to_string),
+        })? {
+            return r.password();
+        }
+        self.password_modify_here(c, who, target, old, new)
+    }
+
+    fn password_modify_here(
         &self,
         c: &Client,
         who: &Principal,

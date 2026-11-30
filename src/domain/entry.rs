@@ -75,7 +75,7 @@ pub struct Entry {
     pub attrs: BTreeMap<String, Attribute>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Modification {
     Add(String, Vec<String>),
     /// An empty list removes the whole attribute.

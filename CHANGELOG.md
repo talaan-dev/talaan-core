@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (0.5.0)
+
+### Added
+- **Write forwarding in a cluster:** `Directory::with_forwarder(Arc<dyn Forwarder>)`. A follower sends a write
+  (`WriteOp`: add, modify, delete, rename, password modify) to the leader instead of answering with a referral; the
+  leader runs it with the same checks (`Directory::apply_forwarded`, which never forwards again), and the follower
+  waits up to 2 s until it has applied the result, so a client reading back from the same member sees its write.
+  Read-only replicas still refer. The transport is talaan-raft's (by Franco; design and transport by Carl).
+- `Principal`, `Client`, `DirError` and `Modification` are serializable.
+
 ## [0.4.2] - 2026-11-30
 
 ### Fixed
