@@ -171,6 +171,8 @@ pub struct Directory {
     vendor_version: String,
     /// Bearer token for HTTP adapters; `None` allows only Basic logins.
     api_token: Option<String>,
+    /// Lockout and disable attributes are the configured admin's (see `with_admin_only_account_state`).
+    admin_only_account_state: bool,
     acl: Acl,
     account_guard: FailureGuard,
     ip_guard: FailureGuard,
@@ -466,6 +468,7 @@ impl Directory {
             admin_epoch: password::epoch(admin_password),
             vendor_version: env!("CARGO_PKG_VERSION").to_string(),
             api_token: None,
+            admin_only_account_state: true,
             acl: Acl {
                 rules: Acl::defaults(),
             },
@@ -499,6 +502,20 @@ impl Directory {
     pub fn with_nested_groups(mut self, on: bool) -> Self {
         self.nested_groups = on;
         self
+    }
+
+    /// Whether only the configured admin (and the API token) may set or clear the lockout and
+    /// disable attributes (`talaanLockedUntil`, `pwdAccountLockedTime`, so SCIM `active` too).
+    /// On by default. Off: access rules decide, as up to talaan-core 0.4.5 (a delegated helpdesk
+    /// may unlock and disable). Attribute options on them are refused either way.
+    pub fn with_admin_only_account_state(mut self, on: bool) -> Self {
+        self.admin_only_account_state = on;
+        self
+    }
+
+    /// True when `who` may not touch lockout attribute `name` whatever the rules say.
+    fn account_state_refused(&self, who: &Principal, name: &str) -> bool {
+        self.admin_only_account_state && is_lockout(name) && !matches!(who, Principal::Admin(_))
     }
 
     pub fn with_api_token(mut self, token: Option<String>) -> Self {
@@ -1264,7 +1281,7 @@ impl Directory {
         if own {
             except.push("userpassword".into());
         }
-        if !admin {
+        if !admin && self.admin_only_account_state {
             except.extend(LOCKOUT.iter().map(|a| a.to_string()));
         }
         let raw = if admin {
@@ -1924,7 +1941,11 @@ impl Directory {
         if let Some(e) = entry.attrs.keys().find_map(|k| option_on_protected(k)) {
             return Err(e);
         }
-        if !matches!(who, Principal::Admin(_)) && entry.attrs.keys().any(|k| is_lockout(k)) {
+        if entry
+            .attrs
+            .keys()
+            .any(|k| self.account_state_refused(who, k))
+        {
             return Err(DirError::InsufficientAccess);
         }
         if entry.get("objectClass").is_none() {
@@ -2024,7 +2045,7 @@ impl Directory {
                     "{a} is maintained by the server"
                 )));
             }
-            if is_lockout(a) && !matches!(who, Principal::Admin(_)) {
+            if self.account_state_refused(who, a) {
                 return Err(DirError::InsufficientAccess);
             }
             if !self.allows(who, Right::Write, &norm, Some(a)) {
@@ -2237,8 +2258,9 @@ impl Directory {
         // dn::rdn reads one attribute per RDN: with multi-valued RDNs (a+b=...), check each part.
         let old_attr = dn::rdn(&entry.dn).map(|(a, _)| a);
         if !matches!(who, Principal::Admin(_))
-            && (is_lockout(&new_attr)
-                || (delete_old_rdn && old_attr.is_some_and(|a| is_lockout(&a))))
+            && (self.account_state_refused(who, &new_attr)
+                || (delete_old_rdn
+                    && old_attr.is_some_and(|a| self.account_state_refused(who, &a))))
         {
             return Err(DirError::InsufficientAccess);
         }

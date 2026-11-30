@@ -2817,3 +2817,88 @@ fn a_filter_on_an_attribute_the_rules_hide_matches_nothing() {
         "the admin still filters on it"
     );
 }
+
+#[test]
+fn account_state_follows_the_rules_when_the_admin_only_switch_is_off() {
+    // talaan 0.5.x keeps 0.5.1's behaviour: a delegated helpdesk may unlock and disable.
+    let rules = vec![
+        AclRule::new(
+            "",
+            "dn:uid=mia,ou=people,dc=x",
+            &["read", "write", "add", "delete"],
+            None,
+        )
+        .unwrap(),
+    ];
+    let (_, d) = dir_with(|d| d.with_acl(rules, true).with_admin_only_account_state(false));
+    let a = admin();
+    let c = Client::default();
+    for u in ["mia", "ann", "bob"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    let mia = d
+        .bind(&c, "uid=mia,ou=people,dc=x", "mia-password")
+        .unwrap();
+    let ann = "uid=ann,ou=people,dc=x";
+    let when = vec!["20991231235959Z".to_string()];
+    // rights() and modify() agree, attribute by attribute (SCIM active=false is this Replace).
+    for (attr, m) in [
+        (
+            "pwdAccountLockedTime",
+            Modification::Replace("pwdAccountLockedTime".into(), when.clone()),
+        ),
+        (
+            "pwdAccountLockedTime",
+            Modification::Delete("pwdAccountLockedTime".into(), vec![]),
+        ),
+        (
+            "talaanLockedUntil",
+            Modification::Replace("talaanLockedUntil".into(), when.clone()),
+        ),
+        (
+            "talaanLockedUntil",
+            Modification::Delete("talaanLockedUntil".into(), vec![]),
+        ),
+    ] {
+        assert!(d.rights(&mia, ann).unwrap().write.allows(attr), "{attr}");
+        d.modify(&mia, ann, &[m]).unwrap();
+    }
+    // add and rename follow the rules too.
+    d.add(
+        &mia,
+        person("cy").with("pwdAccountLockedTime", &["20991231235959Z"]),
+    )
+    .unwrap();
+    d.rename(
+        &mia,
+        "uid=bob,ou=people,dc=x",
+        "pwdAccountLockedTime=20991231235959Z",
+        false,
+        None,
+    )
+    .unwrap();
+    // Someone without the rule still can't.
+    let ann_p = d.bind(&c, ann, "ann-password").unwrap();
+    assert_eq!(
+        d.modify(
+            &ann_p,
+            "uid=mia,ou=people,dc=x",
+            &[Modification::Replace(
+                "pwdAccountLockedTime".into(),
+                when.clone()
+            )]
+        ),
+        Err(DirError::InsufficientAccess)
+    );
+    // Options stay refused whatever the switch says.
+    for attr in ["talaanLockedUntil;x", "pwdAccountLockedTime;x"] {
+        assert!(matches!(
+            d.modify(
+                &mia,
+                ann,
+                &[Modification::Replace(attr.into(), when.clone())]
+            ),
+            Err(DirError::Unwilling(_))
+        ));
+    }
+}
