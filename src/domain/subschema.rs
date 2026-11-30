@@ -29,6 +29,16 @@ const OC_DESC: &str = "1.3.6.1.4.1.1466.115.121.1.37";
 const SYNTAX_DESC: &str = "1.3.6.1.4.1.1466.115.121.1.54";
 const MR_DESC: &str = "1.3.6.1.4.1.1466.115.121.1.30";
 const UUID: &str = "1.3.6.1.1.16.1"; // RFC 4530
+const PRINTABLE: &str = "1.3.6.1.4.1.1466.115.121.1.44";
+const NUMERIC: &str = "1.3.6.1.4.1.1466.115.121.1.36";
+const BIT_STRING: &str = "1.3.6.1.4.1.1466.115.121.1.6";
+const GUIDE: &str = "1.3.6.1.4.1.1466.115.121.1.25";
+const ENHANCED_GUIDE: &str = "1.3.6.1.4.1.1466.115.121.1.21";
+const DELIVERY_METHOD: &str = "1.3.6.1.4.1.1466.115.121.1.14";
+const TELETEX_ID: &str = "1.3.6.1.4.1.1466.115.121.1.51";
+const TELEX: &str = "1.3.6.1.4.1.1466.115.121.1.52";
+const NIS_TRIPLE: &str = "1.3.6.1.1.1.0.0"; // RFC 2307
+const BOOT_PARAMETER: &str = "1.3.6.1.1.1.0.1"; // RFC 2307
 
 const SYNTAXES: &[(&str, &str)] = &[
     (DIR_STRING, "Directory String"),
@@ -50,6 +60,16 @@ const SYNTAXES: &[(&str, &str)] = &[
     (SYNTAX_DESC, "LDAP Syntax Description"),
     (MR_DESC, "Matching Rule Description"),
     (UUID, "UUID"),
+    (PRINTABLE, "Printable String"),
+    (NUMERIC, "Numeric String"),
+    (BIT_STRING, "Bit String"),
+    (GUIDE, "Guide"),
+    (ENHANCED_GUIDE, "Enhanced Guide"),
+    (DELIVERY_METHOD, "Delivery Method"),
+    (TELETEX_ID, "Teletex Terminal Identifier"),
+    (TELEX, "Telex Number"),
+    (NIS_TRIPLE, "NIS Netgroup Triple"),
+    (BOOT_PARAMETER, "Boot Parameter"),
 ];
 
 // Matching rules: (oid, name, syntax).
@@ -63,6 +83,8 @@ const OCTET_MATCH: &str = "octetStringMatch";
 const BOOL_MATCH: &str = "booleanMatch";
 const PHONE_MATCH: &str = "telephoneNumberMatch";
 const UUID_MATCH: &str = "uuidMatch";
+const NUMERIC_MATCH: &str = "numericStringMatch";
+const BIT_MATCH: &str = "bitStringMatch";
 
 const MATCHING_RULES: &[(&str, &str, &str)] = &[
     ("2.5.13.2", CASE_IGNORE, DIR_STRING),
@@ -75,6 +97,8 @@ const MATCHING_RULES: &[(&str, &str, &str)] = &[
     ("2.5.13.13", BOOL_MATCH, BOOLEAN),
     ("2.5.13.20", PHONE_MATCH, TELEPHONE),
     ("1.3.6.1.1.16.2", UUID_MATCH, UUID),
+    ("2.5.13.8", NUMERIC_MATCH, NUMERIC),
+    ("2.5.13.16", BIT_MATCH, BIT_STRING),
 ];
 
 /// An attribute type. `oper`: server-maintained (USAGE directoryOperation, NO-USER-MODIFICATION).
@@ -102,6 +126,17 @@ const fn one(a: At) -> At {
 }
 const fn oper(a: At) -> At {
     At { oper: true, ..a }
+}
+/// No equality rule (RFC 4519 defines none for these syntaxes).
+const fn plain(oid: &'static str, name: &'static str, syntax: &'static str) -> At {
+    At {
+        oid,
+        name,
+        syntax,
+        equality: None,
+        single: false,
+        oper: false,
+    }
 }
 const fn bin(oid: &'static str, name: &'static str, syntax: &'static str) -> At {
     At {
@@ -156,6 +191,170 @@ pub const ATTRIBUTE_TYPES: &[At] = &[
     bin("2.5.4.38", "authorityRevocationList", CERT_LIST),
     bin("2.5.4.39", "certificateRevocationList", CERT_LIST),
     bin("2.5.4.40", "crossCertificatePair", CERT_PAIR),
+    // The rest of RFC 4519. Clients check requested names against this schema before they send
+    // a search (ldap3's check_names), so a missing standard name is an error there: Authentik
+    // asks for distinguishedName.
+    plain("2.5.4.14", "searchGuide", GUIDE),
+    plain("2.5.4.21", "telexNumber", TELEX),
+    plain("2.5.4.22", "teletexTerminalIdentifier", TELETEX_ID),
+    at("2.5.4.24", "x121Address", NUMERIC, NUMERIC_MATCH),
+    at(
+        "2.5.4.25",
+        "internationalISDNNumber",
+        NUMERIC,
+        NUMERIC_MATCH,
+    ),
+    at("2.5.4.27", "destinationIndicator", PRINTABLE, CASE_IGNORE),
+    one(plain(
+        "2.5.4.28",
+        "preferredDeliveryMethod",
+        DELIVERY_METHOD,
+    )),
+    at("2.5.4.45", "x500UniqueIdentifier", BIT_STRING, BIT_MATCH),
+    plain("2.5.4.47", "enhancedSearchGuide", ENHANCED_GUIDE),
+    at("2.5.4.49", "distinguishedName", DN, DN_MATCH),
+    // RFC 4524 (COSINE) attributes not defined elsewhere here.
+    at("0.9.2342.19200300.100.1.4", "info", DIR_STRING, CASE_IGNORE),
+    at(
+        "0.9.2342.19200300.100.1.5",
+        "drink",
+        DIR_STRING,
+        CASE_IGNORE,
+    ),
+    at(
+        "0.9.2342.19200300.100.1.8",
+        "userClass",
+        DIR_STRING,
+        CASE_IGNORE,
+    ),
+    at("0.9.2342.19200300.100.1.9", "host", DIR_STRING, CASE_IGNORE),
+    at(
+        "0.9.2342.19200300.100.1.11",
+        "documentIdentifier",
+        DIR_STRING,
+        CASE_IGNORE,
+    ),
+    at(
+        "0.9.2342.19200300.100.1.12",
+        "documentTitle",
+        DIR_STRING,
+        CASE_IGNORE,
+    ),
+    at(
+        "0.9.2342.19200300.100.1.13",
+        "documentVersion",
+        DIR_STRING,
+        CASE_IGNORE,
+    ),
+    at("0.9.2342.19200300.100.1.14", "documentAuthor", DN, DN_MATCH),
+    at(
+        "0.9.2342.19200300.100.1.15",
+        "documentLocation",
+        DIR_STRING,
+        CASE_IGNORE,
+    ),
+    at(
+        "0.9.2342.19200300.100.1.37",
+        "associatedDomain",
+        IA5,
+        CASE_IGNORE_IA5,
+    ),
+    at("0.9.2342.19200300.100.1.38", "associatedName", DN, DN_MATCH),
+    at(
+        "0.9.2342.19200300.100.1.40",
+        "personalTitle",
+        DIR_STRING,
+        CASE_IGNORE,
+    ),
+    at("0.9.2342.19200300.100.1.43", "co", DIR_STRING, CASE_IGNORE),
+    at(
+        "0.9.2342.19200300.100.1.44",
+        "uniqueIdentifier",
+        DIR_STRING,
+        CASE_IGNORE,
+    ),
+    at(
+        "0.9.2342.19200300.100.1.45",
+        "organizationalStatus",
+        DIR_STRING,
+        CASE_IGNORE,
+    ),
+    at(
+        "0.9.2342.19200300.100.1.48",
+        "buildingName",
+        DIR_STRING,
+        CASE_IGNORE,
+    ),
+    at(
+        "0.9.2342.19200300.100.1.56",
+        "documentPublisher",
+        DIR_STRING,
+        CASE_IGNORE,
+    ),
+    // RFC 2307 (NIS) attributes not defined elsewhere here. RFC 2307 gives some of them
+    // caseExactIA5Match; Talaan compares strings case-insensitively, so it advertises that.
+    at(
+        "1.3.6.1.1.1.1.13",
+        "memberNisNetgroup",
+        IA5,
+        CASE_IGNORE_IA5,
+    ),
+    plain("1.3.6.1.1.1.1.14", "nisNetgroupTriple", NIS_TRIPLE),
+    one(at(
+        "1.3.6.1.1.1.1.15",
+        "ipServicePort",
+        INTEGER,
+        INTEGER_MATCH,
+    )),
+    at(
+        "1.3.6.1.1.1.1.16",
+        "ipServiceProtocol",
+        IA5,
+        CASE_IGNORE_IA5,
+    ),
+    one(at(
+        "1.3.6.1.1.1.1.17",
+        "ipProtocolNumber",
+        INTEGER,
+        INTEGER_MATCH,
+    )),
+    one(at(
+        "1.3.6.1.1.1.1.18",
+        "oncRpcNumber",
+        INTEGER,
+        INTEGER_MATCH,
+    )),
+    at("1.3.6.1.1.1.1.19", "ipHostNumber", IA5, CASE_IGNORE_IA5),
+    one(at(
+        "1.3.6.1.1.1.1.20",
+        "ipNetworkNumber",
+        IA5,
+        CASE_IGNORE_IA5,
+    )),
+    one(at(
+        "1.3.6.1.1.1.1.21",
+        "ipNetmaskNumber",
+        IA5,
+        CASE_IGNORE_IA5,
+    )),
+    at("1.3.6.1.1.1.1.22", "macAddress", IA5, CASE_IGNORE_IA5),
+    plain("1.3.6.1.1.1.1.23", "bootParameter", BOOT_PARAMETER),
+    at("1.3.6.1.1.1.1.24", "bootFile", IA5, CASE_IGNORE_IA5),
+    at("1.3.6.1.1.1.1.26", "nisMapName", DIR_STRING, CASE_IGNORE),
+    one(at("1.3.6.1.1.1.1.27", "nisMapEntry", IA5, CASE_IGNORE_IA5)),
+    // Asked for by the clients we test against (389-DS-style lock flag, SSSD's access filter).
+    one(at(
+        "2.16.840.1.113730.3.1.610",
+        "nsAccountLock",
+        DIR_STRING,
+        CASE_IGNORE,
+    )),
+    at(
+        "1.3.6.1.4.1.5322.17.2.1",
+        "authorizedService",
+        IA5,
+        CASE_IGNORE_IA5,
+    ),
     at("2.5.4.41", "name", DIR_STRING, CASE_IGNORE),
     at("2.5.4.42", "givenName", DIR_STRING, CASE_IGNORE),
     at("2.5.4.43", "initials", DIR_STRING, CASE_IGNORE),
@@ -749,6 +948,159 @@ pub fn structural_class(classes: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every user attribute type of RFC 4519 (section 2).
+    const RFC4519: &[&str] = &[
+        "businessCategory",
+        "c",
+        "cn",
+        "dc",
+        "description",
+        "destinationIndicator",
+        "distinguishedName",
+        "dnQualifier",
+        "enhancedSearchGuide",
+        "facsimileTelephoneNumber",
+        "generationQualifier",
+        "givenName",
+        "houseIdentifier",
+        "initials",
+        "internationalISDNNumber",
+        "l",
+        "member",
+        "name",
+        "o",
+        "ou",
+        "owner",
+        "physicalDeliveryOfficeName",
+        "postalAddress",
+        "postalCode",
+        "postOfficeBox",
+        "preferredDeliveryMethod",
+        "registeredAddress",
+        "roleOccupant",
+        "searchGuide",
+        "seeAlso",
+        "serialNumber",
+        "sn",
+        "st",
+        "street",
+        "telephoneNumber",
+        "teletexTerminalIdentifier",
+        "telexNumber",
+        "title",
+        "uid",
+        "uniqueMember",
+        "userPassword",
+        "x121Address",
+        "x500UniqueIdentifier",
+    ];
+
+    /// RFC 2798 (inetOrgPerson), RFC 4524 (COSINE), RFC 2307 (NIS), and what the integration
+    /// tests' clients ask for (Authentik, Gitea, Grafana, Nextcloud, SSSD defaults).
+    const MORE: &[&str] = &[
+        "audio",
+        "carLicense",
+        "departmentNumber",
+        "displayName",
+        "employeeNumber",
+        "employeeType",
+        "homePhone",
+        "homePostalAddress",
+        "jpegPhoto",
+        "labeledURI",
+        "mail",
+        "manager",
+        "mobile",
+        "pager",
+        "photo",
+        "roomNumber",
+        "secretary",
+        "preferredLanguage",
+        "userSMIMECertificate",
+        "userPKCS12",
+        "associatedDomain",
+        "associatedName",
+        "buildingName",
+        "co",
+        "documentAuthor",
+        "documentIdentifier",
+        "documentLocation",
+        "documentPublisher",
+        "documentTitle",
+        "documentVersion",
+        "drink",
+        "host",
+        "info",
+        "organizationalStatus",
+        "personalTitle",
+        "uniqueIdentifier",
+        "userClass",
+        "uidNumber",
+        "gidNumber",
+        "gecos",
+        "homeDirectory",
+        "loginShell",
+        "shadowLastChange",
+        "shadowMin",
+        "shadowMax",
+        "shadowWarning",
+        "shadowInactive",
+        "shadowExpire",
+        "shadowFlag",
+        "memberUid",
+        "memberNisNetgroup",
+        "nisNetgroupTriple",
+        "ipServicePort",
+        "ipServiceProtocol",
+        "ipProtocolNumber",
+        "oncRpcNumber",
+        "ipHostNumber",
+        "ipNetworkNumber",
+        "ipNetmaskNumber",
+        "macAddress",
+        "bootParameter",
+        "bootFile",
+        "nisMapName",
+        "nisMapEntry",
+        "entryUUID",
+        "memberOf",
+        "createTimestamp",
+        "modifyTimestamp",
+        "nsAccountLock",
+        "authorizedService",
+    ];
+
+    #[test]
+    fn rfc4519_is_complete_and_every_syntax_and_rule_is_published() {
+        for n in RFC4519.iter().chain(MORE) {
+            assert!(
+                ATTRIBUTE_TYPES
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case(n)),
+                "RFC 4519 attribute {n} is missing: schema-checking clients refuse to ask for it"
+            );
+        }
+        for a in ATTRIBUTE_TYPES {
+            assert!(
+                SYNTAXES.iter().any(|(oid, _)| *oid == a.syntax),
+                "{} uses syntax {}, which ldapSyntaxes does not list",
+                a.name,
+                a.syntax
+            );
+            if let Some(eq) = a.equality {
+                assert!(
+                    MATCHING_RULES.iter().any(|(_, name, _)| *name == eq),
+                    "{} uses matching rule {eq}, which matchingRules does not list",
+                    a.name
+                );
+            }
+        }
+        let mut oids = std::collections::HashSet::new();
+        for a in ATTRIBUTE_TYPES {
+            assert!(oids.insert(a.oid), "OID {} is defined twice", a.oid);
+        }
+    }
     use crate::domain::{entry, schema};
     use std::collections::HashSet;
 

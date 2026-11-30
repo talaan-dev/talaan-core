@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (0.4.2)
+
+### Fixed
+- `cn=Subschema` now defines every attribute type of RFC 4519, RFC 4524 (COSINE) and RFC 2307 (NIS), plus
+  `nsAccountLock` and `authorizedService`, with their syntaxes and matching rules. Clients that check requested
+  attribute names against the server's schema before searching (Python's ldap3, used by Authentik) refused names
+  the schema didn't list: Authentik's group sync asks for `distinguishedName` and failed with "invalid attribute
+  type distinguishedName" against Talaan 0.4.0–0.4.3. A test now asserts every name of those RFCs (and the ones our
+  integration clients ask for) is defined, and that every syntax and matching rule used is published. Found by the
+  Authentik integration test; root cause by Franco (by Carl).
+
 ## [0.4.1] - 2026-11-30
 
 ### Security
