@@ -2287,3 +2287,81 @@ fn reports_by_manager_can_be_searched_as_of_a_past_time() {
     assert_eq!(reports("carol", None), bob);
     assert!(reports("carol", Some(AsOf::Seq(then))).is_empty());
 }
+
+#[test]
+fn a_directory_manager_reads_and_writes_everything_and_only_while_the_rules_say_so() {
+    let rule = |attrs: Option<&[&str]>| {
+        AclRule::new(
+            "",
+            "group:cn=managers,ou=groups,dc=x",
+            &["read", "write"],
+            attrs,
+        )
+        .unwrap()
+    };
+    let (store, d) = dir_with(|d| d.with_acl(vec![rule(None)], true));
+    let a = admin();
+    let c = Client::default();
+    for u in ["mia", "ann"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    d.add(
+        &a,
+        Entry::new("cn=managers,ou=groups,dc=x")
+            .with("objectClass", &["groupOfNames"])
+            .with("member", &["uid=mia,ou=people,dc=x"]),
+    )
+    .unwrap();
+    let mia = d
+        .bind(&c, "uid=mia,ou=people,dc=x", "mia-password")
+        .unwrap();
+    let ann = d
+        .bind(&c, "uid=ann,ou=people,dc=x", "ann-password")
+        .unwrap();
+    assert!(d.is_directory_manager(&a));
+    assert!(d.is_directory_manager(&mia));
+    // Reading everything (the built-in `users read`) without writing everything is not enough.
+    assert!(!d.is_directory_manager(&ann));
+    assert!(!d.is_directory_manager(&Principal::Anonymous));
+    // The change feed is for managers; the raw log (hashes) stays the admin's.
+    let feed = d.events_after(&mia, 0, 100).unwrap();
+    assert!(!feed.is_empty());
+    assert!(feed.iter().all(|e| {
+        e.entry
+            .as_ref()
+            .is_none_or(|e| e.get("userPassword").is_none())
+    }));
+    assert_eq!(
+        d.events_after(&ann, 0, 100),
+        Err(DirError::InsufficientAccess)
+    );
+    assert_eq!(
+        d.export_after(&mia, 0, 100),
+        Err(DirError::InsufficientAccess)
+    );
+    // Leaving the group ends it at once.
+    d.modify(
+        &a,
+        "cn=managers,ou=groups,dc=x",
+        &[Modification::Replace(
+            "member".into(),
+            vec!["uid=ann,ou=people,dc=x".into()],
+        )],
+    )
+    .unwrap();
+    assert!(!d.is_directory_manager(&mia));
+    assert!(d.is_directory_manager(&ann));
+    // So does narrowing the rule: the same data under a rule limited to some attributes.
+    let narrowed = Directory::new(store, vec![], "dc=x", "cn=admin,dc=x", ADMIN_PW)
+        .unwrap()
+        .with_acl(vec![rule(Some(&["mail"]))], true);
+    assert!(!narrowed.is_directory_manager(&ann));
+    // A user whose entry is the suffix gains nothing from a `self` rule there.
+    let (_, s) = dir_with(|d| {
+        d.with_acl(
+            vec![AclRule::new("", "self", &["read", "write"], None).unwrap()],
+            true,
+        )
+    });
+    assert!(!s.is_directory_manager(&Principal::User("dc=x".into())));
+}
