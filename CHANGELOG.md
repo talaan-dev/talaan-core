@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-01
+
 ### Added
 - `Directory::is_directory_manager(who)`: the configured admin, or a user the access rules let read and write every
   attribute of every naming context (from `rights()` at each suffix). Worked out on each call, never stored: leaving
@@ -19,13 +21,12 @@ All notable changes to this project are documented here. The format follows
 ### Security
 - Lockout is the configured admin's: only the admin (and the server, after failed logins) may set or clear
   `talaanLockedUntil` and `pwdAccountLockedTime`, on modify, on add and on rename (as the new RDN, or an old RDN
-  value deleted with `deleteoldrdn`). Access rules never grant them, so a user with
-  a write-everything rule (a directory manager) can no longer unlock or disable accounts with a plain LDAP modify or
-  SCIM. `rights()` leaves them out of `write` for everyone but the admin (found by Carl). This changes behaviour: a
-  delegated helpdesk (any non-admin with write rules) can no longer unlock or disable accounts, and a SCIM `active`
-  change (which maps to `pwdAccountLockedTime`) by a non-admin caller now gets 403. Unlocking and disabling are the
-  configured admin's. A server-kept attribute (`modifiersName`, …) can no longer name an entry, for anyone (found by
-  Carl).
+  value deleted with `deleteoldrdn`). Access rules never grant them, so a user with a write-everything rule (a
+  directory manager) can no longer unlock or disable accounts with a plain LDAP modify or SCIM. `rights()` leaves
+  them out of `write` for everyone but the admin (found by Carl). This changes behaviour: a delegated helpdesk (any
+  non-admin with write rules) can no longer unlock or disable accounts, and a SCIM `active` change (which maps to
+  `pwdAccountLockedTime`) by a non-admin caller now gets 403. Unlocking and disabling are the configured admin's. A
+  server-kept attribute (`modifiersName`, …) can no longer name an entry, for anyone (found by Carl).
 
 ## [0.4.5] - 2026-12-01
 
