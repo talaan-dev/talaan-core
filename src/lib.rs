@@ -5,16 +5,16 @@ pub mod application;
 pub mod domain;
 
 pub use application::directory::{
-    AS_OF_CONTROL_OID, AsOf, BindPolicy, Client, DirError, Directory, LOCKED_UNTIL,
-    PAGED_RESULTS_OID, PASSWORD_MODIFY_OID, Principal, STARTTLS_OID, SearchEnd, SearchLimits,
-    WHOAMI_OID,
+    AS_OF_CONTROL_OID, AsOf, BindPolicy, Client, DirError, Directory, LOCKED_UNTIL, LogPoint,
+    PAGED_RESULTS_OID, PASSWORD_MODIFY_OID, Principal, Rights, STARTTLS_OID, SearchEnd,
+    SearchLimits, Timeline, WHOAMI_OID, Writable,
 };
 pub use application::forward::{Forwarder, WriteOp, WriteResult};
 pub use application::ports::{
     Consensus, EntryStore, EventSink, FailureReporter, NoObserver, Observer, StoreError,
 };
 pub use domain::{
-    acl::Rule as AclRule,
+    acl::{Rule as AclRule, Visible},
     dn::Scope,
     entry::{Entry, Modification},
     event::{DirectoryEvent, EventKind, PendingEvent},

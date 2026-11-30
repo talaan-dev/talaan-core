@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `Directory::rights(who, dn)`: what a requester may do with one entry, from the same checks the server runs for each
+  request, so it never reports more than the server allows: `read` (`Visible`), `write` (`Writable`: what a modify
+  would be accepted for, without server-kept attributes, and without your own `userPassword`, which changes only
+  through Password Modify), `add`, `delete`, `change_own_password` and `reset_password` (someone else's entry, by the
+  admin or a user an access rule lets write `userPassword` there: password resets are delegable by rule). It answers
+  from the rules only, so it doesn't tell whether the entry exists. `Acl::granted(who, right, target)` generalises
+  `Acl::visible`. A test checks `rights()` against `modify()` for a set of cases.
+- `Directory::timeline(who)`: the oldest and newest log positions a reader can travel between, with their times, for
+  a time scrubber. `EntryStore::first_seq()` (a default for every store; a compacting store returns where its
+  history is whole).
+- `Rights`, `Writable`, `Timeline`, `LogPoint` and `Visible` are exported; `Visible` is `Eq`.
+- Tested: a search on `manager` as of a past time returns the reports of that time (org trees in the 0.6.0 web UI).
+
+### Security
+- `history()` of your own entry hides the attributes the access rules hide from you, as search does (found by
+  Patrick).
+
 ## [0.4.4] - 2026-12-01
 
 ### Security

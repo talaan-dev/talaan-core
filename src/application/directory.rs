@@ -242,6 +242,64 @@ impl SearchLimits {
     }
 }
 
+/// What a requester may do with one entry (see [`Directory::rights`]). It never reports more
+/// than the server allows: each part is the check the server runs for that request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rights {
+    /// Attributes it may read (names lowercased: attribute names are case-insensitive).
+    pub read: Visible,
+    /// Attributes a modify by it would be accepted for.
+    pub write: Writable,
+    /// May create entries below it.
+    pub add: bool,
+    /// May delete or rename it.
+    pub delete: bool,
+    /// It is its own entry and it may change its password (through Password Modify or the web
+    /// UI, with the current password).
+    pub change_own_password: bool,
+    /// It is someone else's entry and it may set its password without the current one (the
+    /// admin, or a user an access rule lets write `userPassword` there: a delegated helpdesk).
+    pub reset_password: bool,
+}
+
+/// Which attributes a modify may change (see [`Rights::write`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Writable {
+    /// Every attribute but these (server-kept ones, and `userpassword` on your own entry).
+    All {
+        except: Vec<String>,
+    },
+    /// Only these (lowercased).
+    Only(Vec<String>),
+    Nothing,
+}
+
+impl Writable {
+    /// Whether a modify of `attr` would be accepted.
+    pub fn allows(&self, attr: &str) -> bool {
+        let a = attr.to_ascii_lowercase();
+        match self {
+            Writable::All { except } => !except.contains(&a),
+            Writable::Only(list) => list.contains(&a),
+            Writable::Nothing => false,
+        }
+    }
+}
+
+/// A position in the log and its time (Unix ms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogPoint {
+    pub seq: u64,
+    pub at_ms: u64,
+}
+
+/// See [`Directory::timeline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeline {
+    pub first: LogPoint,
+    pub head: LogPoint,
+}
+
 /// How a bounded search ended (see [`Directory::search_bounded`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchEnd {
@@ -1174,6 +1232,88 @@ impl Directory {
         })
     }
 
+    /// What `who` may do with the entry at `target`, from the same checks the server runs for
+    /// each request (the admin: all but server-kept attributes). For a UI that hides what it
+    /// can't do; every request is still checked. Answers from the rules only, so it doesn't
+    /// tell whether `target` exists.
+    pub fn rights(&self, who: &Principal, target: &str) -> Result<Rights, DirError> {
+        let norm = dn::normalize(target)?;
+        let admin = matches!(who, Principal::Admin(_));
+        let own = matches!(who, Principal::User(me) if *me == norm);
+        // What modify() refuses whatever the rules say.
+        let mut except: Vec<String> = OPERATIONAL.iter().map(|a| a.to_string()).collect();
+        if own {
+            except.push("userpassword".into());
+        }
+        let raw = if admin {
+            Visible::All
+        } else {
+            let r = Self::requester(who);
+            self.acl
+                .granted(&r, Right::Write, &norm, &|g, u| self.is_member(g, u))
+        };
+        let write = match raw {
+            Visible::All => Writable::All { except },
+            Visible::Only(list) => {
+                let list: Vec<String> = list
+                    .into_iter()
+                    .map(|a| a.to_ascii_lowercase())
+                    .filter(|a| !except.contains(a))
+                    .collect();
+                if list.is_empty() {
+                    Writable::Nothing
+                } else {
+                    Writable::Only(list)
+                }
+            }
+            Visible::Nothing => Writable::Nothing,
+        };
+        let pw_rule = self.allows(who, Right::Write, &norm, Some("userPassword"));
+        let read = if admin {
+            Visible::All
+        } else {
+            let r = Self::requester(who);
+            self.acl
+                .granted(&r, Right::Read, &norm, &|g, u| self.is_member(g, u))
+        };
+        Ok(Rights {
+            read,
+            write,
+            add: self.allows(who, Right::Add, &norm, None),
+            delete: self.allows(who, Right::Delete, &norm, None),
+            change_own_password: own && pw_rule,
+            reset_password: !own && *who != Principal::Anonymous && pw_rule,
+        })
+    }
+
+    /// The span of the log a reader can travel in: the oldest position the directory can be read
+    /// as of, and the newest, each with its time (for a time scrubber). Times are those of the
+    /// first events at or after each position; 0 when the log is empty.
+    pub fn timeline(&self, who: &Principal) -> Result<Timeline, DirError> {
+        if *who == Principal::Anonymous && !self.acl.anonymous_may_read() {
+            return Err(DirError::InsufficientAccess);
+        }
+        let head = self.store.head()?;
+        let first = self.store.first_seq()?.min(head);
+        let at = |seq: u64| -> Result<u64, DirError> {
+            Ok(self
+                .store
+                .events_after(seq.saturating_sub(1), 1)?
+                .first()
+                .map_or(0, |e| e.at_ms))
+        };
+        Ok(Timeline {
+            first: LogPoint {
+                seq: first,
+                at_ms: if first == 0 { 0 } else { at(first)? },
+            },
+            head: LogPoint {
+                seq: head,
+                at_ms: if head == 0 { 0 } else { at(head)? },
+            },
+        })
+    }
+
     /// Search (RFC 4511 §4.5). With `as_of`, the search runs against the directory as it
     /// was at that point in the log. Results are what `who` may read, sorted parents first.
     pub fn search(
@@ -1593,10 +1733,22 @@ impl Directory {
         if !may {
             return Err(DirError::InsufficientAccess);
         }
+        // Attributes the rules hide stay hidden in the past too, on your own entry as well.
+        let admin = matches!(who, Principal::Admin(_));
         Ok(self
             .store
             .history(&norm)?
             .into_iter()
+            .map(|mut ev| {
+                if !admin {
+                    ev.entry = ev.entry.map(|e| {
+                        let dn = e.dn.clone();
+                        self.readable(who, &norm, e)
+                            .unwrap_or_else(|| Entry::new(dn))
+                    });
+                }
+                ev
+            })
             .map(redact_event)
             .collect())
     }
