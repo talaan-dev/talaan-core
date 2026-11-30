@@ -2209,6 +2209,7 @@ impl Directory {
                 "{new_attr} is maintained by the server"
             )));
         }
+        // dn::rdn reads one attribute per RDN: with multi-valued RDNs (a+b=...), check each part.
         let old_attr = dn::rdn(&entry.dn).map(|(a, _)| a);
         if !matches!(who, Principal::Admin(_))
             && (is_lockout(&new_attr)
