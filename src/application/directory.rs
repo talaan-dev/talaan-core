@@ -262,7 +262,9 @@ pub struct Rights {
     pub reset_password: bool,
 }
 
-/// Which attributes a modify may change (see [`Rights::write`]).
+/// Which attributes a modify may change (see [`Rights::write`]). The naming attribute (`uid` in
+/// `uid=juan,...`) can be listed: a modify may add values to it, but never remove the value in the
+/// DN, which changes only by renaming the entry (modrdn).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Writable {
     /// Every attribute but these (server-kept ones, and `userpassword` on your own entry).
