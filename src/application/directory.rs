@@ -437,7 +437,6 @@ impl Directory {
         self
     }
 
-    /// Extra root DSE attributes the adapters provide (SASL mechanisms, extensions).
     /// The server's version for the root DSE's `vendorVersion` (default: this crate's version,
     /// which is not the server's). A server passes its own, e.g. `env!("CARGO_PKG_VERSION")`.
     pub fn with_vendor_version(mut self, version: impl Into<String>) -> Self {
@@ -452,6 +451,7 @@ impl Directory {
         &self.admin_epoch
     }
 
+    /// Extra root DSE attributes the adapters provide (SASL mechanisms, extensions).
     pub fn with_root_dse(mut self, extras: Vec<(String, Vec<String>)>) -> Self {
         self.root_dse_extras = extras;
         self
