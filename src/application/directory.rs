@@ -818,7 +818,39 @@ impl Directory {
 
     /// Simple bind (RFC 4513 §5.1). Empty DN and password is anonymous. Repeated failures
     /// lock the account and the client IP for a while.
+    /// An LDAP bind: `bind_via` with protocol `ldap`.
     pub fn bind(&self, c: &Client, bind_dn: &str, pw: &str) -> Result<Principal, DirError> {
+        self.bind_via(c, "ldap", bind_dn, pw)
+    }
+
+    /// Check a login, and count it for the `protocol` it came in on (ldap, http, ...): every
+    /// login with a password goes through here, so failed ones are visible whatever the path
+    /// (a password spray over HTTP too, not only once something locks). Anonymous binds aren't
+    /// logins and aren't counted.
+    pub fn bind_via(
+        &self,
+        c: &Client,
+        protocol: &str,
+        bind_dn: &str,
+        pw: &str,
+    ) -> Result<Principal, DirError> {
+        let kind = std::cell::Cell::new("error");
+        let r = self.check_login(c, bind_dn, pw, &kind);
+        match &r {
+            Ok(Principal::Anonymous) => {}
+            Ok(_) => self.observer.login(protocol, "success"),
+            Err(_) => self.observer.login(protocol, kind.get()),
+        }
+        r
+    }
+
+    fn check_login(
+        &self,
+        c: &Client,
+        bind_dn: &str,
+        pw: &str,
+        kind: &std::cell::Cell<&'static str>,
+    ) -> Result<Principal, DirError> {
         if bind_dn.trim().is_empty() && pw.is_empty() {
             return Ok(Principal::Anonymous);
         }
@@ -828,12 +860,16 @@ impl Directory {
                 "unauthenticated bind not allowed".into(),
             ));
         }
-        let norm = dn::normalize(bind_dn).map_err(|_| DirError::InvalidCredentials)?;
+        let norm = dn::normalize(bind_dn).map_err(|_| {
+            kind.set("invalid_credentials");
+            DirError::InvalidCredentials
+        })?;
         let now = (self.clock)();
         let ip_key = c.ip.map(|ip| format!("ip:{ip}"));
         let acct_key = format!("dn:{norm}");
         if let Some(k) = &ip_key {
             self.ip_guard.check(k, now).map_err(|retry_ms| {
+                kind.set("locked");
                 self.observer.throttled("bind", "ip_locked");
                 DirError::Throttled {
                     reason: "too many failed logins from this address".into(),
@@ -844,6 +880,7 @@ impl Directory {
         self.account_guard
             .check(&acct_key, now)
             .map_err(|retry_ms| {
+                kind.set("locked");
                 self.observer.throttled("bind", "account_locked");
                 DirError::Throttled {
                     reason: "too many failed logins for this account".into(),
@@ -852,6 +889,7 @@ impl Directory {
             })?;
         // A full password-check gate answers "busy" (LDAP 51, HTTP 429), not a failed login.
         let busy = |_| {
+            kind.set("busy");
             self.observer.throttled("bind", "hash_busy");
             DirError::Throttled {
                 reason: "too many logins at once; try again".into(),
@@ -908,6 +946,7 @@ impl Directory {
                         .and_then(|e| e.first(LOCKED_UNTIL).map(str::to_string))
                     && until.as_str() > generalized_time(now).as_str()
                 {
+                    kind.set("locked");
                     self.observer.throttled("bind", "account_locked");
                     return Err(DirError::Throttled {
                         reason: "too many failed logins for this account".into(),
@@ -920,6 +959,7 @@ impl Directory {
                 {
                     self.observer.throttled("bind", "ip_locked");
                 }
+                kind.set("invalid_credentials");
                 Err(DirError::InvalidCredentials)
             }
         }
@@ -1108,7 +1148,7 @@ impl Directory {
             let raw = String::from_utf8(raw).map_err(|_| DirError::InvalidCredentials)?;
             // RFC 7617: the user-id ends at the first ':'; the password may contain ':'.
             let (user, pw) = raw.split_once(':').ok_or(DirError::InvalidCredentials)?;
-            return match self.bind(c, &self.login_dn(user), pw)? {
+            return match self.bind_via(c, "http", &self.login_dn(user), pw)? {
                 Principal::Anonymous => Err(DirError::InvalidCredentials),
                 p => Ok(p),
             };
@@ -2386,7 +2426,7 @@ impl Directory {
                         .into(),
                 ));
             };
-            self.bind(c, &norm, o)?;
+            self.bind_via(c, "password_change", &norm, o)?;
         }
         if !self.allows(who, Right::Write, &norm, Some("userPassword")) {
             return Err(DirError::InsufficientAccess);

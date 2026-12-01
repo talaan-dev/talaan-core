@@ -2902,3 +2902,74 @@ fn account_state_follows_the_rules_when_the_admin_only_switch_is_off() {
         ));
     }
 }
+
+/// Records `Observer::login` calls as "protocol result".
+#[derive(Default)]
+struct Logins(Mutex<Vec<String>>);
+impl talaan_core::Observer for Logins {
+    fn login(&self, protocol: &str, result: &str) {
+        self.0.lock().unwrap().push(format!("{protocol} {result}"));
+    }
+}
+
+#[test]
+fn every_login_is_counted_once_with_its_protocol_and_result() {
+    let seen = Arc::new(Logins::default());
+    let obs: Arc<dyn talaan_core::Observer> = seen.clone();
+    let (_, d) = dir_with(|d| {
+        d.with_observer(obs)
+            .with_bind_policy(talaan_core::BindPolicy {
+                account_failures: 2,
+                account_lockout_ms: 60_000,
+                ip_failures: 100,
+                ip_lockout_ms: 60_000,
+                window_ms: 60_000,
+            })
+    });
+    let a = admin();
+    d.add(&a, person("ann")).unwrap();
+    d.add(&a, person("bob")).unwrap();
+    let c = Client::default();
+    let ann = "uid=ann,ou=people,dc=x";
+    let take = || std::mem::take(&mut *seen.0.lock().unwrap());
+    take();
+    // LDAP: a success, then wrong passwords until the account locks.
+    d.bind(&c, ann, "ann-password").unwrap();
+    assert!(d.bind(&c, ann, "wrong").is_err());
+    assert!(d.bind(&c, ann, "wrong").is_err());
+    assert!(d.bind(&c, ann, "ann-password").is_err(), "locked now");
+    assert_eq!(
+        take(),
+        [
+            "ldap success",
+            "ldap invalid_credentials",
+            "ldap invalid_credentials",
+            "ldap locked"
+        ]
+    );
+    // HTTP Basic (the API, SCIM, MCP, the gateway): counted as http.
+    use base64::Engine;
+    let basic = |u: &str, p: &str| {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"))
+        )
+    };
+    let bob = "uid=bob,ou=people,dc=x";
+    d.authenticate_http(&c, &basic(bob, "bob-password"))
+        .unwrap();
+    assert!(d.authenticate_http(&c, &basic(bob, "nope")).is_err());
+    assert_eq!(take(), ["http success", "http invalid_credentials"]);
+    // A caller names its protocol; anonymous binds aren't logins.
+    d.bind_via(&c, "http", bob, "bob-password").unwrap();
+    d.bind(&c, "", "").unwrap();
+    assert_eq!(take(), ["http success"]);
+    // The current password in a password change is a login check too.
+    let bob_p = d.bind(&c, bob, "bob-password").unwrap();
+    take();
+    assert!(
+        d.password_modify(&c, &bob_p, Some(bob), Some("wrong"), Some("New-passw0rd-1"))
+            .is_err()
+    );
+    assert_eq!(take(), ["password_change invalid_credentials"]);
+}

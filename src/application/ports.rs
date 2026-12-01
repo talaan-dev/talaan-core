@@ -96,6 +96,11 @@ pub trait Observer: Send + Sync {
     /// not show it yet); refused (the leader answered no, e.g. access or schema); unavailable (no
     /// leader reachable, or no answer: it may or may not have been applied).
     fn forwarded_write(&self, _outcome: &str) {}
+    /// One login attempt (a bind with a password), counted once, by `Directory::bind_via`.
+    /// `protocol`: ldap, http or password_change (the current password of a password change);
+    /// `result`: success, invalid_credentials, locked (an account or address locked out),
+    /// busy (the password-check gate was full) or error.
+    fn login(&self, _protocol: &str, _result: &str) {}
 }
 
 /// An observer that records nothing, for builds without metrics.
