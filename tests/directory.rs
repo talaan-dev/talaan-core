@@ -3107,6 +3107,7 @@ fn a_weaker_argon2_hash_is_remade_at_the_next_login() {
 fn a_reset_can_require_a_change_at_the_next_login() {
     let (_, d) = dir_with(|d| d.with_enforce_must_change(true));
     let a = admin();
+    assert!(d.must_change_enforced());
     let c = Client::default();
     d.add(&a, person("bob")).unwrap();
     let bob = "uid=bob,ou=people,dc=x";
@@ -3243,6 +3244,7 @@ fn without_enforcement_pwd_reset_is_an_ordinary_attribute() {
     // Core's default (0.4.10 behaviour): an imported pwdReset: TRUE changes nothing.
     let (_, d) = dir_with(|d| d.with_must_change_after_reset(true));
     let a = admin();
+    assert!(!d.must_change_enforced());
     let c = Client::default();
     d.add(&a, person("dee").with("pwdReset", &["TRUE"]))
         .unwrap();

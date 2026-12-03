@@ -632,6 +632,11 @@ impl Directory {
         self
     }
 
+    /// Whether must-change is enforced here, so a UI offers "must change at next login".
+    pub fn must_change_enforced(&self) -> bool {
+        self.enforce_must_change
+    }
+
     /// With [`Directory::with_enforce_must_change`] on: every password someone other than the
     /// user sets (an admin or manager reset, LDAP or SCIM provisioning) marks `pwdReset: TRUE`.
     /// Off by default.

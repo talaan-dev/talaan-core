@@ -18,8 +18,8 @@ All notable changes to this project are documented here. The format follows
   generated, and `pwdReset: TRUE` in the same write), or over LDAP by writing `pwdReset: TRUE` with the new
   `userPassword`: whoever may write `pwdReset` (only the admin with `with_admin_only_account_state`, the default).
   `with_must_change_after_reset(true)` marks every password someone other than the user sets, LDAP and SCIM
-  provisioning included. `must_change_password(dn)` tells a UI to go straight to the change form. `pwdReset` takes
-  TRUE or FALSE.
+  provisioning included. `must_change_password(dn)` tells a UI to go straight to the change form, and
+  `must_change_enforced()` whether to offer the option. `pwdReset` takes TRUE or FALSE.
 
 ## [0.4.10] - 2026-12-03
 
