@@ -13,6 +13,12 @@ All notable changes to this project are documented here. The format follows
   result)`, whose default calls `login(protocol, result)`, so an observer written for 0.4.11 still counts every
   login. A fixed set of values, so metric labels stay bounded.
 
+### Fixed
+- **`with_must_change_after_reset` no longer marks hashes the admin imports** (a migration, an LDIF restore): an add
+  or modify by the admin whose new `userPassword` values are all hashes isn't a reset, so a directory migrated into
+  a server with it on doesn't make every user change their password. Plain-text passwords (provisioning) and resets
+  through Password Modify or `reset_password` are still marked.
+
 ## [0.4.11] - 2026-12-03
 
 ### Added

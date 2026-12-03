@@ -2250,6 +2250,9 @@ impl Directory {
         expand_object_classes(&mut entry);
         self.check_schema(&entry)?;
         if let Some(pw) = entry.get("userPassword").map(<[String]>::to_vec) {
+            // Hashes the admin imports (a migration) aren't a reset: only new passwords are marked.
+            let imported =
+                matches!(who, Principal::Admin(_)) && pw.iter().all(|v| password::is_hashed(v));
             entry.set(
                 "userPassword",
                 hash_passwords(
@@ -2261,6 +2264,7 @@ impl Directory {
             );
             if self.enforce_must_change
                 && self.must_change_after_reset
+                && !imported
                 && entry.get(PWD_RESET).is_none()
                 && who.dn() != norm
             {
@@ -2383,15 +2387,27 @@ impl Directory {
         }
         // A new password: the user's own change clears pwdReset; one set by anyone else marks
         // it when must_change_after_reset is on. Written explicitly in the same modify, it's kept.
-        let password_set = mods.iter().any(|m| {
-            matches!(m, Modification::Add(n, v) | Modification::Replace(n, v)
-                if n.eq_ignore_ascii_case("userPassword") && !v.is_empty())
-        });
+        let new_passwords: Vec<&String> = mods
+            .iter()
+            .filter_map(|m| match m {
+                Modification::Add(n, v) | Modification::Replace(n, v)
+                    if n.eq_ignore_ascii_case("userPassword") =>
+                {
+                    Some(v)
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let password_set = !new_passwords.is_empty();
+        // Hashes the admin imports aren't a reset (Password Modify marks its own resets explicitly).
+        let imported = matches!(who, Principal::Admin(_))
+            && new_passwords.iter().all(|v| password::is_hashed(v));
         let explicit = mods.iter().any(|m| is_pwd_reset(mod_attr(m)));
         if self.enforce_must_change && password_set && !explicit {
             if who.dn() == norm {
                 entry.set(PWD_RESET, vec![]);
-            } else if self.must_change_after_reset {
+            } else if self.must_change_after_reset && !imported {
                 entry.set(PWD_RESET, vec!["TRUE".into()]);
             }
         }
@@ -2735,7 +2751,10 @@ impl Directory {
         }
         let (pw, generated) = self.new_password_value(who, &norm, new)?;
         let mut mods = vec![Modification::Replace("userPassword".into(), vec![pw])];
-        if must_change {
+        // The write below carries a hash as the admin, which modify takes for an import: a reset
+        // of someone else's password says so itself.
+        let reset = who.dn() != norm && self.enforce_must_change && self.must_change_after_reset;
+        if must_change || reset {
             mods.push(Modification::Replace(PWD_RESET.into(), vec!["TRUE".into()]));
         }
         self.modify(&Principal::Admin(who.dn().to_string()), &norm, &mods)?;

@@ -3387,4 +3387,59 @@ fn logins_are_counted_with_their_transport() {
             "http plain success",
         ]
     );
+
+#[test]
+fn imported_hashes_are_not_resets_even_with_must_change_after_reset() {
+    let (_, d) = dir_with(|d| {
+        d.with_enforce_must_change(true)
+            .with_must_change_after_reset(true)
+    });
+    let a = admin();
+    let c = Client::default();
+    let hash = talaan_core::domain::password::hash("migrated-pw-1");
+    // A migration: the admin adds entries with the hashes they had. Not a reset: unmarked.
+    d.add(&a, person("mig").with("userPassword", &[&hash]))
+        .unwrap();
+    let mig = "uid=mig,ou=people,dc=x";
+    assert!(!d.must_change_password(mig));
+    let p = d.bind(&c, mig, "migrated-pw-1").unwrap();
+    d.search(&p, "dc=x", Scope::Sub, &all(), &[], None).unwrap();
+    // ... nor a modify bringing a hash.
+    let hash2 = talaan_core::domain::password::hash("migrated-pw-2");
+    d.modify(
+        &a,
+        mig,
+        &[Modification::Replace("userPassword".into(), vec![hash2])],
+    )
+    .unwrap();
+    assert!(!d.must_change_password(mig));
+    // Plain-text provisioning is still marked, by add and by modify.
+    d.add(&a, person("prov")).unwrap();
+    assert!(d.must_change_password("uid=prov,ou=people,dc=x"));
+    d.modify(
+        &a,
+        mig,
+        &[Modification::Replace(
+            "userPassword".into(),
+            vec!["plain-set-pw-1".into()],
+        )],
+    )
+    .unwrap();
+    assert!(d.must_change_password(mig));
+    // Resets through Password Modify and reset_password (which write a hash internally) too.
+    d.modify(&a, mig, &[Modification::Delete("pwdReset".into(), vec![])])
+        .unwrap();
+    d.password_modify(&c, &a, Some(mig), None, Some("reset-by-pm-1"))
+        .unwrap();
+    assert!(d.must_change_password(mig), "Password Modify reset");
+    d.modify(&a, mig, &[Modification::Delete("pwdReset".into(), vec![])])
+        .unwrap();
+    d.reset_password(&a, mig, Some("reset-by-rp-1"), false)
+        .unwrap();
+    assert!(d.must_change_password(mig), "reset_password");
+    // The user's own change still clears it.
+    let p = d.bind(&c, mig, "reset-by-rp-1").unwrap();
+    d.password_modify(&c, &p, None, Some("reset-by-rp-1"), Some("mig-own-new-1"))
+        .unwrap();
+    assert!(!d.must_change_password(mig));
 }
