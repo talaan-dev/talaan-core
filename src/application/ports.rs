@@ -97,9 +97,11 @@ pub trait Observer: Send + Sync {
     /// leader reachable, or no answer: it may or may not have been applied).
     fn forwarded_write(&self, _outcome: &str) {}
     /// One login attempt (a bind with a password), counted once, by `Directory::bind_via`.
-    /// `protocol`: ldap, http or password_change (the current password of a password change);
+    /// `protocol`: ldap, http, password_change (the current password of a password change) or
+    /// http_token (a wrong API token; failures only, as a good one comes with every request);
     /// `result`: success, invalid_credentials, locked (an account or address locked out),
-    /// busy (the password-check gate was full) or error.
+    /// busy (the password-check gate was full) or error (anything else, including a refused
+    /// request such as a name with an empty password, or a store error: not only server faults).
     fn login(&self, _protocol: &str, _result: &str) {}
 }
 

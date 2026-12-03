@@ -2960,6 +2960,10 @@ fn every_login_is_counted_once_with_its_protocol_and_result() {
         .unwrap();
     assert!(d.authenticate_http(&c, &basic(bob, "nope")).is_err());
     assert_eq!(take(), ["http success", "http invalid_credentials"]);
+    // A wrong API token: counted (failures only); a name with an empty password is an error.
+    assert!(d.authenticate_http(&c, "Bearer not-the-token").is_err());
+    assert!(d.bind(&c, bob, "").is_err());
+    assert_eq!(take(), ["http_token invalid_credentials", "ldap error"]);
     // A caller names its protocol; anonymous binds aren't logins.
     d.bind_via(&c, "http", bob, "bob-password").unwrap();
     d.bind(&c, "", "").unwrap();

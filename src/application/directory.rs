@@ -1137,7 +1137,12 @@ impl Directory {
                 Some(t) if password::ct_eq(given.as_bytes(), t.as_bytes()) => {
                     Ok(Principal::Admin(API_ACTOR.into()))
                 }
-                _ => Err(DirError::InvalidCredentials),
+                _ => {
+                    // Only failures: a good token comes with every API request, so counting
+                    // successes would only mirror the request rate.
+                    self.observer.login("http_token", "invalid_credentials");
+                    Err(DirError::InvalidCredentials)
+                }
             };
         }
         if let Some(b64) = header.strip_prefix("Basic ") {
