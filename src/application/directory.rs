@@ -171,6 +171,8 @@ pub struct Directory {
     vendor_version: String,
     /// Bearer token for HTTP adapters; `None` allows only Basic logins.
     api_token: Option<String>,
+    /// What every new plain-text password must meet (see `with_password_policy`).
+    password_policy: password::PasswordPolicy,
     /// Lockout and disable attributes are the configured admin's (see `with_admin_only_account_state`).
     admin_only_account_state: bool,
     acl: Acl,
@@ -358,21 +360,52 @@ fn option_on_protected(name: &str) -> Option<DirError> {
 /// store a value that is already a hash; anyone else's value is hashed as the password it is,
 /// so nobody can plant a weak or hostile hash. A recognised hash this build cannot verify is
 /// replaced by an unusable marker, so no clear text or weak hash is kept.
-fn hash_passwords(values: Vec<String>, admin: bool) -> Result<Vec<String>, DirError> {
+fn hash_passwords(
+    values: Vec<String>,
+    admin: bool,
+    policy: &password::PasswordPolicy,
+    names: &[String],
+) -> Result<Vec<String>, DirError> {
     values
         .into_iter()
         .map(|v| match password::scheme(&v) {
+            // An imported hash asking for more than the Argon2 ceiling: refused, or every login
+            // to that account would allocate it (Patrick).
+            Some(_) if admin && !password::within_cost_limits(&v) => Err(DirError::AttributeError(
+                "userPassword: an {ARGON2} hash above the cost limits (memory 1 GiB, 10 iterations, 16 lanes)"
+                    .into(),
+            )),
             // Good, maybe not verifiable by this build: kept byte for byte, so a build with
             // `legacy-hashes` can still log the user in later.
             Some(s) if admin && s.verifiable => Ok(v),
             Some(s) if admin => Ok(format!("{{UNSUPPORTED}}{}", s.name)),
             _ if admin && password::is_hashed(&v) => Ok(v),
-            _ => password::try_hash(&v).map_err(|_| DirError::Throttled {
+            // A plain-text password, from anyone (the admin's provisioning too): the policy first.
+            _ => policy
+                .check(&v, names)
+                .map_err(DirError::AttributeError)
+                .and_then(|_| password::try_hash(&v).map_err(|_| DirError::Throttled {
                 reason: "too many password checks at once; try again".into(),
                 retry_ms: 1000,
-            }),
+            })),
         })
         .collect()
+}
+
+/// An entry's own names, which a password may not contain under `forbid_uid`: every uid and cn,
+/// and the local part of every mail.
+fn own_names(e: &Entry) -> Vec<String> {
+    let mut out: Vec<String> = ["uid", "cn"]
+        .iter()
+        .flat_map(|a| e.get(a).map(<[String]>::to_vec).unwrap_or_default())
+        .collect();
+    out.extend(
+        e.get("mail")
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|m| m.split('@').next().map(str::to_string)),
+    );
+    out
 }
 
 /// Superclasses of the standard object classes (RFC 4519, RFC 2798, RFC 2307), so that
@@ -440,13 +473,33 @@ pub fn select(entry: &Entry, attrs: &[String]) -> Entry {
     out
 }
 
-/// Random password for the password-modify operation when none is given.
-fn generate_password() -> String {
+/// Random password for the password-modify operation when none is given: 24 characters (more
+/// if the policy's minimum is higher, fewer if its maximum is lower), drawn again until it meets
+/// the policy, at most 1000 times: it draws from base64url, so the "other" class comes only from
+/// `-` and `_` (about one draw in two has one at 24 characters), and the cap turns a policy it
+/// can't meet into an error instead of a thread spinning forever (LOW-37, Patrick).
+fn generate_password(
+    policy: &password::PasswordPolicy,
+    names: &[String],
+) -> Result<String, DirError> {
     use base64::Engine;
-    let mut bytes = [0u8; 18];
-    bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    bytes[16..].copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..2]);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    let len = 24.max(policy.min_length).min(policy.max_length);
+    for _ in 0..1000 {
+        let mut s = String::new();
+        while s.chars().count() < len {
+            s.push_str(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(uuid::Uuid::new_v4().as_bytes()),
+            );
+        }
+        let s: String = s.chars().take(len).collect();
+        if policy.check(&s, names).is_ok() {
+            return Ok(s);
+        }
+    }
+    Err(DirError::Unwilling(
+        "the password policy can't be met by a generated password: give the new password".into(),
+    ))
 }
 
 impl Directory {
@@ -468,6 +521,7 @@ impl Directory {
             admin_epoch: password::epoch(admin_password),
             vendor_version: env!("CARGO_PKG_VERSION").to_string(),
             api_token: None,
+            password_policy: password::PasswordPolicy::default(),
             admin_only_account_state: true,
             acl: Acl {
                 rules: Acl::defaults(),
@@ -516,6 +570,20 @@ impl Directory {
     /// True when `who` may not touch lockout attribute `name` whatever the rules say.
     fn account_state_refused(&self, who: &Principal, name: &str) -> bool {
         self.admin_only_account_state && is_lockout(name) && !matches!(who, Principal::Admin(_))
+    }
+
+    /// The rules every new plain-text password must meet, on every path (Password Modify, LDAP
+    /// add and modify, SCIM, the web UI), the admin's included; a hash the admin imports is
+    /// exempt. A refusal is `AttributeError("password policy: …")` (LDAP constraintViolation).
+    pub fn with_password_policy(mut self, p: password::PasswordPolicy) -> Result<Self, DirError> {
+        p.validate().map_err(DirError::Unwilling)?;
+        self.password_policy = p;
+        Ok(self)
+    }
+
+    /// The password policy, for a form that shows its rules.
+    pub fn password_policy(&self) -> &password::PasswordPolicy {
+        &self.password_policy
     }
 
     pub fn with_api_token(mut self, token: Option<String>) -> Self {
@@ -1022,8 +1090,14 @@ impl Directory {
     /// A login that matched a hash migrated from another directory replaces it with Argon2id
     /// (recorded in history as `cn=talaan`). Best effort: a replica or follower cannot write and
     /// leaves it for a login on the writer.
+    /// After a successful login, replace a hash from another directory (legacy scheme) or an
+    /// Argon2id hash weaker than the configured cost with a new one. Through the normal write
+    /// path (replicated; on a cluster follower it isn't applied, and a later login on the leader
+    /// does it), only if the value is unchanged meanwhile, and never failing the login: the
+    /// outcome goes to `Observer::password_upgrade`.
     fn upgrade_legacy_hash(&self, dn: &str, pw: &str) {
-        let legacy = |h: &String| password::scheme(h).is_some_and(|s| s.legacy);
+        let legacy =
+            |h: &String| password::scheme(h).is_some_and(|s| s.legacy) || password::needs_rehash(h);
         let Ok(Some(e)) = self.store.get(dn) else {
             return;
         };
@@ -1040,6 +1114,7 @@ impl Directory {
         };
         // Busy: left for the next login.
         let Ok(new) = password::try_hash(pw) else {
+            self.observer.password_upgrade("busy");
             return;
         };
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
@@ -1051,6 +1126,7 @@ impl Directory {
             return;
         };
         if !values.contains(&old) {
+            self.observer.password_upgrade("changed_meanwhile");
             return;
         }
         let values = values
@@ -1065,7 +1141,11 @@ impl Directory {
             Some(e),
             None,
         );
-        let _ = self.commit_all(vec![ev]);
+        self.observer
+            .password_upgrade(match self.commit_all(vec![ev]) {
+                Ok(_) => "upgraded",
+                Err(_) => "failed",
+            });
     }
 
     fn lock_account(&self, dn: &str, until_ms: u64) -> Result<(), DirError> {
@@ -2014,7 +2094,12 @@ impl Directory {
         if let Some(pw) = entry.get("userPassword").map(<[String]>::to_vec) {
             entry.set(
                 "userPassword",
-                hash_passwords(pw, matches!(who, Principal::Admin(_)))?,
+                hash_passwords(
+                    pw,
+                    matches!(who, Principal::Admin(_)),
+                    &self.password_policy,
+                    &own_names(&entry),
+                )?,
             );
         }
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
@@ -2106,13 +2191,23 @@ impl Directory {
                 Modification::Add(n, v) if n.eq_ignore_ascii_case("userpassword") => {
                     Modification::Add(
                         n.clone(),
-                        hash_passwords(v.clone(), matches!(who, Principal::Admin(_)))?,
+                        hash_passwords(
+                            v.clone(),
+                            matches!(who, Principal::Admin(_)),
+                            &self.password_policy,
+                            &own_names(&entry),
+                        )?,
                     )
                 }
                 Modification::Replace(n, v) if n.eq_ignore_ascii_case("userpassword") => {
                     Modification::Replace(
                         n.clone(),
-                        hash_passwords(v.clone(), matches!(who, Principal::Admin(_)))?,
+                        hash_passwords(
+                            v.clone(),
+                            matches!(who, Principal::Admin(_)),
+                            &self.password_policy,
+                            &own_names(&entry),
+                        )?,
                     )
                 }
                 other => other.clone(),
@@ -2436,16 +2531,29 @@ impl Directory {
         if !self.allows(who, Right::Write, &norm, Some("userPassword")) {
             return Err(DirError::InsufficientAccess);
         }
-        let generated = new.is_none().then(generate_password);
+        let names = self
+            .store
+            .get(&norm)?
+            .map(|e| own_names(&e))
+            .unwrap_or_default();
+        let generated = match new {
+            None => Some(generate_password(&self.password_policy, &names)?),
+            Some(_) => None,
+        };
         let pw = new
             .map(str::to_string)
             .or_else(|| generated.clone())
             .unwrap_or_default();
         // The write below runs as the admin, which would keep a value that looks like a hash
         // as is: only the admin may store a hash, so anyone else's new password is hashed here.
-        let pw = hash_passwords(vec![pw], matches!(who, Principal::Admin(_)))?
-            .pop()
-            .unwrap_or_default();
+        let pw = hash_passwords(
+            vec![pw],
+            matches!(who, Principal::Admin(_)),
+            &self.password_policy,
+            &names,
+        )?
+        .pop()
+        .unwrap_or_default();
         self.modify(
             &Principal::Admin(who.dn().to_string()),
             &norm,

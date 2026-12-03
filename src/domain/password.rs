@@ -1,7 +1,7 @@
 //! Password hashing. Stored as `{ARGON2}<PHC string>`, the scheme name OpenLDAP uses.
 
 use argon2::{
-    Argon2,
+    Algorithm, Argon2, Params, Version,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -257,10 +257,110 @@ pub fn scheme(v: &str) -> Option<Scheme> {
     }
 }
 
+/// The Argon2id cost new hashes get: memory in KiB, iterations, lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Argon2Cost {
+    pub m_kib: u32,
+    pub t: u32,
+    pub p: u32,
+}
+
+impl Argon2Cost {
+    /// The floor (OWASP's minimum for Argon2id, and the default): a cost may only be stronger.
+    pub const MIN: Argon2Cost = Argon2Cost {
+        m_kib: 19456,
+        t: 2,
+        p: 1,
+    };
+    /// The ceiling, for configured costs and for stored hashes alike: a hash asking for more is
+    /// refused (an import) or never verified (a login), so one hostile or mistaken hash can't make
+    /// every login to its account allocate gigabytes or spin.
+    pub const MAX: Argon2Cost = Argon2Cost {
+        m_kib: 1024 * 1024,
+        t: 10,
+        p: 16,
+    };
+
+    fn within_max(&self) -> bool {
+        self.m_kib <= Self::MAX.m_kib && self.t <= Self::MAX.t && self.p <= Self::MAX.p
+    }
+
+    /// Weaker than `other` in any of the three.
+    fn weaker_than(&self, other: &Argon2Cost) -> bool {
+        self.m_kib < other.m_kib || self.t < other.t || self.p < other.p
+    }
+
+    fn params(&self) -> Params {
+        Params::new(self.m_kib, self.t, self.p, None).expect("checked against MIN and MAX")
+    }
+}
+
+static COST: OnceLock<Argon2Cost> = OnceLock::new();
+
+/// Set the Argon2id cost of new hashes, once, before the first password is hashed or checked
+/// (like [`configure_gate`]). Refused below [`Argon2Cost::MIN`] in any part (stronger only) or
+/// above [`Argon2Cost::MAX`]. `Ok(false)`: a cost was already set (and stays).
+pub fn configure_argon2(cost: Argon2Cost) -> Result<bool, String> {
+    if cost.weaker_than(&Argon2Cost::MIN) {
+        return Err(format!(
+            "argon2 cost below the minimum (memory {} KiB, {} iterations, {} lanes): it can only be raised",
+            Argon2Cost::MIN.m_kib,
+            Argon2Cost::MIN.t,
+            Argon2Cost::MIN.p
+        ));
+    }
+    if !cost.within_max() {
+        return Err(format!(
+            "argon2 cost above the maximum (memory {} KiB, {} iterations, {} lanes)",
+            Argon2Cost::MAX.m_kib,
+            Argon2Cost::MAX.t,
+            Argon2Cost::MAX.p
+        ));
+    }
+    Ok(COST.set(cost).is_ok())
+}
+
+/// The cost new hashes get.
+pub fn argon2_cost() -> Argon2Cost {
+    *COST.get().unwrap_or(&Argon2Cost::MIN)
+}
+
+/// The cost a stored `{ARGON2}` hash was made with, without hashing anything.
+fn stored_cost(phc: &PasswordHash) -> Option<Argon2Cost> {
+    let p = Params::try_from(phc).ok()?;
+    Some(Argon2Cost {
+        m_kib: p.m_cost(),
+        t: p.t_cost(),
+        p: p.p_cost(),
+    })
+}
+
+/// Whether an `{ARGON2}` value is within [`Argon2Cost::MAX`] (anything else: true). An import
+/// over it is refused, and it would never verify.
+pub fn within_cost_limits(stored: &str) -> bool {
+    let Some(phc) = stored.strip_prefix(PREFIX) else {
+        return true;
+    };
+    PasswordHash::new(phc)
+        .ok()
+        .and_then(|h| stored_cost(&h))
+        .is_some_and(|c| c.within_max())
+}
+
+/// An `{ARGON2}` hash made with a weaker cost than the configured one: re-hash it at the next
+/// successful login.
+pub fn needs_rehash(stored: &str) -> bool {
+    stored
+        .strip_prefix(PREFIX)
+        .and_then(|phc| PasswordHash::new(phc).ok())
+        .and_then(|h| stored_cost(&h))
+        .is_some_and(|c| c.weaker_than(&argon2_cost()))
+}
+
 fn argon2_hash(plain: &str) -> String {
-    let phc = Argon2::default()
+    let phc = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_cost().params())
         .hash_password(plain.as_bytes())
-        .expect("argon2 with default params cannot fail");
+        .expect("argon2 within MIN..MAX cannot fail");
     format!("{PREFIX}{phc}")
 }
 
@@ -284,6 +384,10 @@ fn check(plain: &str, stored: &str, run: impl FnOnce(&dyn Fn() -> bool) -> bool)
     let Ok(h) = PasswordHash::new(phc) else {
         return false;
     };
+    // Over the ceiling: never verified, and nothing is allocated for it.
+    if !stored_cost(&h).is_some_and(|c| c.within_max()) {
+        return false;
+    }
     run(&|| {
         Argon2::default()
             .verify_password(plain.as_bytes(), &h)
@@ -667,5 +771,190 @@ mod tests {
         assert!(verify("s3cret!", &h));
         assert!(!verify("wrong", &h));
         assert!(!verify("s3cret!", "s3cret!"));
+    }
+}
+
+/// Rules every new plain-text password must meet, on every path. Lengths count characters
+/// (Unicode scalar values), not bytes; passwords aren't normalized. Classes are ASCII: lower
+/// `a-z`, upper `A-Z`, digit `0-9`, and everything else counts as "other".
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PasswordPolicy {
+    pub min_length: usize,
+    /// Longer is refused: a huge value would only cost hashing time.
+    pub max_length: usize,
+    /// How many of the 4 classes (lower, upper, digit, other) it must contain.
+    pub require_classes: u8,
+    /// It may not contain the entry's own name: any `uid` or `cn` value, or a `mail` local part
+    /// (each of 3 characters or more), compared case-insensitively.
+    pub forbid_uid: bool,
+}
+
+impl Default for PasswordPolicy {
+    fn default() -> Self {
+        Self {
+            min_length: 8,
+            max_length: 1024,
+            require_classes: 0,
+            forbid_uid: false,
+        }
+    }
+}
+
+impl PasswordPolicy {
+    /// Whether the policy itself makes sense.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.min_length == 0 || self.min_length > self.max_length {
+            return Err(
+                "password policy: min_length must be at least 1 and at most max_length".into(),
+            );
+        }
+        // Room for every required class, and for a generated password that can meet them (LOW-37).
+        if self.max_length < 8 {
+            return Err("password policy: max_length must be at least 8".into());
+        }
+        if self.require_classes > 4 {
+            return Err("password policy: require_classes is at most 4".into());
+        }
+        Ok(())
+    }
+
+    /// Check `pw` for an entry whose own name values are `names` (uid, cn, mail local parts).
+    /// The error says which rule failed, never the password.
+    pub fn check(&self, pw: &str, names: &[String]) -> Result<(), String> {
+        let n = pw.chars().count();
+        if n < self.min_length {
+            return Err(format!(
+                "password policy: at least {} characters",
+                self.min_length
+            ));
+        }
+        if n > self.max_length {
+            return Err(format!(
+                "password policy: at most {} characters",
+                self.max_length
+            ));
+        }
+        let classes = [
+            pw.chars().any(|c| c.is_ascii_lowercase()),
+            pw.chars().any(|c| c.is_ascii_uppercase()),
+            pw.chars().any(|c| c.is_ascii_digit()),
+            pw.chars().any(|c| !c.is_ascii_alphanumeric()),
+        ]
+        .iter()
+        .filter(|b| **b)
+        .count();
+        if classes < self.require_classes as usize {
+            return Err(format!(
+                "password policy: use at least {} of lowercase, uppercase, digits and other characters",
+                self.require_classes
+            ));
+        }
+        if self.forbid_uid {
+            let lower = pw.to_lowercase();
+            if names
+                .iter()
+                .filter(|v| v.chars().count() >= 3)
+                .any(|v| lower.contains(&v.to_lowercase()))
+            {
+                return Err("password policy: it may not contain your user name or name".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn each_rule_and_its_edges() {
+        let p = PasswordPolicy {
+            min_length: 10,
+            max_length: 12,
+            require_classes: 3,
+            forbid_uid: true,
+        };
+        let names = vec![
+            "carla".to_string(),
+            "Carla Ramos".to_string(),
+            "cr".to_string(),
+        ];
+        assert!(
+            p.check("Short1!", &names)
+                .unwrap_err()
+                .contains("at least 10")
+        );
+        assert!(
+            p.check("Waytoolong123!", &names)
+                .unwrap_err()
+                .contains("at most 12")
+        );
+        assert!(
+            p.check("alllowerok", &names)
+                .unwrap_err()
+                .contains("at least 3 of")
+        );
+        assert!(
+            p.check("xCARLAx99Z", &names)
+                .unwrap_err()
+                .contains("may not contain")
+        );
+        assert!(
+            p.check("cr-Good12!x", &names).is_ok(),
+            "names under 3 characters don't count"
+        );
+        // Characters, not bytes: 10 'é' are 20 bytes but 10 characters ('é' is "other").
+        let p2 = PasswordPolicy {
+            min_length: 10,
+            max_length: 10,
+            require_classes: 1,
+            forbid_uid: false,
+        };
+        assert!(p2.check(&"é".repeat(10), &[]).is_ok());
+        assert!(
+            PasswordPolicy {
+                min_length: 0,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PasswordPolicy {
+                require_classes: 5,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(PasswordPolicy::default().validate().is_ok());
+    }
+
+    #[test]
+    fn the_argon2_cost_is_bounded_both_ways() {
+        let weak = Argon2Cost {
+            m_kib: 8192,
+            ..Argon2Cost::MIN
+        };
+        assert!(configure_argon2(weak).is_err());
+        // Too short for every class, or for a generated password (LOW-37).
+        let tiny = PasswordPolicy {
+            min_length: 3,
+            max_length: 3,
+            require_classes: 4,
+            forbid_uid: false,
+        };
+        assert!(tiny.validate().is_err());
+        let huge = Argon2Cost {
+            t: 11,
+            ..Argon2Cost::MIN
+        };
+        assert!(configure_argon2(huge).is_err());
+        // A stored hash over the ceiling never verifies (and nothing is allocated for it).
+        let over = "{ARGON2}$argon2id$v=19$m=4194304,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
+        assert!(!within_cost_limits(over));
+        assert!(!verify("x", over));
+        assert!(within_cost_limits(&hash("ok")));
     }
 }

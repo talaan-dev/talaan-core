@@ -19,4 +19,5 @@ pub use domain::{
     entry::{Entry, Modification},
     event::{DirectoryEvent, EventKind, PendingEvent},
     filter::Filter,
+    password::{Argon2Cost, PasswordPolicy},
 };
