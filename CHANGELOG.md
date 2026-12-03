@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.13] - 2026-12-04
+
 ### Security
 - **Password checks stay within the memory the server budgets for** (security review MEDIUM-1). Each check holds
   gate slots in proportion to its hash's memory (in units of the configured cost), so the checks running at once
