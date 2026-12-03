@@ -3670,3 +3670,57 @@ fn a_hash_too_costly_to_check_is_counted_and_warned_about() {
     assert!(d.bind(&c, "uid=uma,ou=people,dc=x", "wrong").is_err());
     assert_eq!(seen.0.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn replicated_and_restored_events_lose_values_under_protected_oids() {
+    // Security review N1: a restore or a replica replays events an older server wrote, when
+    // values under a protected attribute's OID weren't refused yet.
+    let (store, d) = dir_with(|d| d);
+    let mut e = Entry::new("uid=old,ou=people,dc=x")
+        .with("objectClass", &["inetOrgPerson"])
+        .with("uid", &["old"])
+        .with("cn", &["Old"])
+        .with("sn", &["O"])
+        .with("2.5.4.35", &["clear-text"])
+        .with("OID.2.5.4.35;x", &["clear-text"])
+        .with("1.3.6.1.4.1.42.2.27.8.1.22", &["TRUE"])
+        .with("1.3.6.1.4.1.42.2.27.8.1.17", &["20261204000000Z"])
+        .with(
+            "2.25.203361157072571637504597907948600948491.1.1",
+            &["4102444800"],
+        );
+    e.set(
+        "userPassword",
+        vec![talaan_core::domain::password::hash("old-pw-1")],
+    );
+    let ev = DirectoryEvent {
+        seq: store.head().unwrap() + 1,
+        at_ms: 1,
+        actor: "cn=admin,dc=x".into(),
+        dn: "uid=old,ou=people,dc=x".into(),
+        kind: EventKind::Added,
+        entry: Some(e.clone()),
+        from: None,
+    };
+    // The helper the restore uses.
+    let mut copy = ev.clone();
+    assert_eq!(drop_protected_oids(&mut copy), 5);
+    // A replica applying it.
+    d.replicate(&ev).unwrap();
+    let got = store.get("uid=old,ou=people,dc=x").unwrap().unwrap();
+    for name in [
+        "2.5.4.35",
+        "OID.2.5.4.35;x",
+        "1.3.6.1.4.1.42.2.27.8.1.22",
+        "1.3.6.1.4.1.42.2.27.8.1.17",
+        "2.25.203361157072571637504597907948600948491.1.1",
+    ] {
+        assert!(got.get(name).is_none(), "{name} kept");
+    }
+    // Everything else, the real password included, arrives as it was.
+    assert_eq!(got.first("cn"), Some("Old"));
+    assert!(
+        d.bind(&Client::default(), "uid=old,ou=people,dc=x", "old-pw-1")
+            .is_ok()
+    );
+}

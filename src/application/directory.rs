@@ -427,6 +427,22 @@ fn check_pwd_reset(e: &Entry) -> Result<(), DirError> {
     }
 }
 
+/// Drops values stored under a protected attribute's numeric OID (`2.5.4.35` for userPassword,
+/// and the pwdReset and lock OIDs) from an event about to be imported as is: a restore or a
+/// replica replays events written by an older server, which didn't refuse them (security
+/// review N1). Returns how many attributes it dropped.
+pub fn drop_protected_oids(ev: &mut DirectoryEvent) -> usize {
+    let Some(e) = ev.entry.as_mut() else {
+        return 0;
+    };
+    let before = e.attrs.len();
+    e.attrs.retain(|k, _| {
+        let b = crate::domain::entry::base_name(k);
+        !PROTECTED_OIDS.iter().any(|(o, _)| b == *o)
+    });
+    before - e.attrs.len()
+}
+
 /// The protected attributes' numeric OIDs, refused as attribute names (security review LOW-5).
 const PROTECTED_OIDS: &[(&str, &str)] = &[
     ("2.5.4.35", "userPassword"),
@@ -2266,6 +2282,10 @@ impl Directory {
 
     /// Apply an event replicated from the primary.
     pub fn replicate(&self, ev: &DirectoryEvent) -> Result<(), DirError> {
+        // A primary on an older version may send values written under a protected OID.
+        let mut clean = ev.clone();
+        drop_protected_oids(&mut clean);
+        let ev = &clean;
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let before = self.store.get(&ev.dn)?;
         self.store.import(ev)?;
