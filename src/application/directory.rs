@@ -721,7 +721,7 @@ impl Directory {
             w.insert(dn.to_string(), now);
         }
         warn(&format!(
-            "password check skipped for {dn}: its stored hash needs m={} KiB, t={}, p={}, over the \
+            "password check skipped for {dn:?}: its stored hash needs m={} KiB, t={}, p={}, over the \
              password-check budget of {budget} KiB (limits.max_concurrent_hashes × [password] \
              argon2_memory_kib; caps 1 GiB, t=10, p=16); the login fails like a wrong password. \
              Raise [password] argon2_memory_kib or limits.max_concurrent_hashes, or reset this password",
