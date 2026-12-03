@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-12-03
+
 ### Added
 - **Password policy**: `Directory::with_password_policy(PasswordPolicy { min_length, max_length, require_classes,
   forbid_uid })` (defaults 8, 1024, 0, false), read back with `password_policy()` for a form that shows its rules.
