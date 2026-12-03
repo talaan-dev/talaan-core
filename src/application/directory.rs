@@ -475,11 +475,16 @@ pub fn select(entry: &Entry, attrs: &[String]) -> Entry {
 
 /// Random password for the password-modify operation when none is given: 24 characters (more
 /// if the policy's minimum is higher, fewer if its maximum is lower), drawn again until it meets
-/// the policy.
-fn generate_password(policy: &password::PasswordPolicy, names: &[String]) -> String {
+/// the policy, at most 1000 times: it draws from base64url, so the "other" class comes only from
+/// `-` and `_` (about one draw in two has one at 24 characters), and the cap turns a policy it
+/// can't meet into an error instead of a thread spinning forever (LOW-37, Patrick).
+fn generate_password(
+    policy: &password::PasswordPolicy,
+    names: &[String],
+) -> Result<String, DirError> {
     use base64::Engine;
     let len = 24.max(policy.min_length).min(policy.max_length);
-    loop {
+    for _ in 0..1000 {
         let mut s = String::new();
         while s.chars().count() < len {
             s.push_str(
@@ -489,9 +494,12 @@ fn generate_password(policy: &password::PasswordPolicy, names: &[String]) -> Str
         }
         let s: String = s.chars().take(len).collect();
         if policy.check(&s, names).is_ok() {
-            return s;
+            return Ok(s);
         }
     }
+    Err(DirError::Unwilling(
+        "the password policy can't be met by a generated password: give the new password".into(),
+    ))
 }
 
 impl Directory {
@@ -2528,9 +2536,10 @@ impl Directory {
             .get(&norm)?
             .map(|e| own_names(&e))
             .unwrap_or_default();
-        let generated = new
-            .is_none()
-            .then(|| generate_password(&self.password_policy, &names));
+        let generated = match new {
+            None => Some(generate_password(&self.password_policy, &names)?),
+            Some(_) => None,
+        };
         let pw = new
             .map(str::to_string)
             .or_else(|| generated.clone())

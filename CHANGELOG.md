@@ -14,7 +14,8 @@ All notable changes to this project are documented here. The format follows
   constraintViolation (19), naming the rule, never the password. Lengths count characters, not bytes; passwords
   aren't normalized. `require_classes` counts ASCII lowercase, uppercase, digits and everything else; `forbid_uid`
   refuses a password containing the entry's uid, cn or mail local part (each of 3+ characters, any case). A password
-  the server generates meets it. A hash the admin imports is exempt.
+  the server generates meets it (or, if the policy can't be met by one, the request is refused). A hash the admin
+  imports is exempt. `max_length` is at least 8.
 - **A stronger Argon2id cost**: `password::configure_argon2(Argon2Cost { m_kib, t, p })`, set once before the
   first password is hashed. It can only be raised: below 19456 KiB / 2 iterations / 1 lane it's refused, and above
   1 GiB / 10 / 16 too. Old hashes keep working; one made with a weaker cost is re-made at the user's next successful
