@@ -22,6 +22,12 @@ All notable changes to this project are documented here. The format follows
   login, through the normal write path and never failing the login (`Observer::password_upgrade(outcome)`). That
   changes the stored password, so the user's other web sessions end once.
 
+### Changed
+- **New passwords need 8 characters on every path.** The default `min_length` (8) now applies to SCIM and LDAP
+  provisioning and to admin resets too, which accepted any length before; a provisioning tool that sets short initial
+  passwords now gets LDAP constraintViolation (19) / SCIM 400. Give it longer passwords, let the server generate one
+  (Password Modify without a new password), or lower `min_length` (at least 1).
+
 ### Security
 - A stored or imported `{ARGON2}` hash asking for more than 1 GiB, 10 iterations or 16 lanes is refused on import
   and never verified (nothing is allocated for it), so one hostile or mistaken hash can't make every login to that
