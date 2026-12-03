@@ -60,10 +60,26 @@ fn same(attr: &str, a: &str, b: &str) -> bool {
 /// Never returned, never logged.
 pub const SECRET: &[&str] = &["userpassword"];
 
+/// userPassword's OID: a value stored under it (written before 0.4.13 refused that) is kept out
+/// of reads and events like the password itself.
+const SECRET_OIDS: &[&str] = &["2.5.4.35"];
+
+/// The attribute name without `;options` and without a leading `OID.` (any case).
+pub fn base_name(name: &str) -> &str {
+    let base = name.split(';').next().unwrap_or_default().trim();
+    match base.get(..4) {
+        Some(p) if p.eq_ignore_ascii_case("oid.") => &base[4..],
+        _ => base,
+    }
+}
+
 /// Whether `name` is a secret attribute, whatever its `;options` (`userPassword;x` is one).
 pub fn is_secret(name: &str) -> bool {
-    let base = name.split(';').next().unwrap_or_default().trim();
-    SECRET.iter().any(|s| base.eq_ignore_ascii_case(s))
+    let base = base_name(name);
+    SECRET
+        .iter()
+        .chain(SECRET_OIDS)
+        .any(|s| base.eq_ignore_ascii_case(s))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

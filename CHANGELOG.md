@@ -19,6 +19,13 @@ All notable changes to this project are documented here. The format follows
   19), and `pwdReset` stays. Without a pending change, setting the same password again is allowed as before.
 - A reset forwarded by a cluster follower is checked again on the leader: someone who must change their own password
   first can't set anyone else's (LOW-1).
+- **The protected attributes can't be written by OID** (security review LOW-5, rated MEDIUM): `2.5.4.35`
+  (userPassword), and the OIDs of `pwdReset`, `pwdAccountLockedTime` and `talaanLockedUntil`, with or without
+  `;options` or an `OID.` prefix, are refused in add, modify and rename ("use the attribute name"). By number,
+  userPassword was stored in clear text, readable by anyone who could read the entry, and didn't change the
+  password; the others slipped past their rules. A value already stored under `2.5.4.35` is kept out of reads,
+  history, the change feed, filters and compare like a password; the admin can still delete it. Writing them by name
+  is unchanged.
 
 ### Fixed
 - `forbid_uid` checks a new password against the names the whole modify leaves (a `uid` added in the same modify

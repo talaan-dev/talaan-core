@@ -3526,3 +3526,89 @@ fn forbid_uid_sees_a_uid_changed_in_the_same_modify() {
         "{r:?}"
     );
 }
+
+#[test]
+fn protected_attributes_by_oid_are_refused_and_old_values_stay_hidden() {
+    // Security review LOW-5 (rated MEDIUM): by number, userPassword was stored in clear text and
+    // readable, and the lock and pwdReset attributes slipped past their rules.
+    let (store, d) = dir_with(|d| d);
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("ora")).unwrap();
+    d.add(&a, person("pat")).unwrap();
+    let ora = "uid=ora,ou=people,dc=x";
+    let refused = |r: Result<DirectoryEvent, DirError>, what: &str| match r {
+        Err(DirError::Unwilling(m)) => assert!(m.contains("use the attribute name"), "{what}: {m}"),
+        other => panic!("{what}: expected a refusal, got {other:?}"),
+    };
+    for name in [
+        "2.5.4.35",
+        "OID.2.5.4.35",
+        "2.5.4.35;x-tag",
+        "1.3.6.1.4.1.42.2.27.8.1.22",
+        "1.3.6.1.4.1.42.2.27.8.1.17",
+        "2.25.203361157072571637504597907948600948491.1.1",
+    ] {
+        // Modify (the admin's too), and add.
+        refused(
+            d.modify(
+                &a,
+                ora,
+                &[Modification::Replace(name.into(), vec!["x".into()])],
+            ),
+            name,
+        );
+        refused(
+            d.add(&a, person(&format!("n{}", name.len())).with(name, &["x"])),
+            name,
+        );
+    }
+    // A rename to an RDN by number.
+    let r = d.rename(&a, ora, "2.5.4.35=x", false, None);
+    assert!(
+        matches!(&r, Err(DirError::Unwilling(m)) if m.contains("use the attribute name")),
+        "{r:?}"
+    );
+
+    // A value stored that way before 0.4.13 (imported straight into the log): hidden from
+    // readers, from history, and from filters and compare.
+    let mut e = store.get(ora).unwrap().unwrap();
+    e.set("2.5.4.35", vec!["old-clear-text".into()]);
+    store
+        .import(&DirectoryEvent {
+            seq: store.head().unwrap() + 1,
+            at_ms: 1,
+            actor: "cn=admin,dc=x".into(),
+            dn: ora.into(),
+            kind: EventKind::Modified,
+            entry: Some(e),
+            from: None,
+        })
+        .unwrap();
+    let pat = d
+        .bind(&c, "uid=pat,ou=people,dc=x", "pat-password")
+        .unwrap();
+    for who in [&pat, &a] {
+        let got = d.search(who, ora, Scope::Base, &all(), &[], None).unwrap();
+        assert!(got[0].get("2.5.4.35").is_none(), "read by {who:?}");
+        let hist = d.history(who, ora).unwrap();
+        assert!(
+            hist.iter().all(|ev| ev
+                .entry
+                .as_ref()
+                .is_none_or(|e| e.get("2.5.4.35").is_none())),
+            "history for {who:?}"
+        );
+    }
+    let probe = Filter::Equal("2.5.4.35".into(), "old-clear-text".into());
+    assert!(
+        d.search(&pat, "dc=x", Scope::Sub, &probe, &[], None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(d.compare(&pat, ora, "2.5.4.35", "old-clear-text").is_err());
+    // The admin can still delete it (the cleanup the upgrade notes give).
+    d.modify(&a, ora, &[Modification::Delete("2.5.4.35".into(), vec![])])
+        .unwrap();
+    assert!(store.get(ora).unwrap().unwrap().get("2.5.4.35").is_none());
+}

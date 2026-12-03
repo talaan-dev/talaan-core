@@ -421,9 +421,27 @@ fn check_pwd_reset(e: &Entry) -> Result<(), DirError> {
     }
 }
 
+/// The protected attributes' numeric OIDs, refused as attribute names (security review LOW-5).
+const PROTECTED_OIDS: &[(&str, &str)] = &[
+    ("2.5.4.35", "userPassword"),
+    ("1.3.6.1.4.1.42.2.27.8.1.22", "pwdReset"),
+    ("1.3.6.1.4.1.42.2.27.8.1.17", "pwdAccountLockedTime"),
+    (
+        "2.25.203361157072571637504597907948600948491.1.1",
+        "talaanLockedUntil",
+    ),
+];
+
 /// `userPassword;x`, `talaanLockedUntil;x`, `modifiersName;x`: attribute options would slip past
 /// hashing, redaction and the rules above (they key on the bare name), so they're refused there.
 fn option_on_protected(name: &str) -> Option<DirError> {
+    // By number, the protected attributes would slip past the same checks (they key on names).
+    let oid = crate::domain::entry::base_name(name);
+    if let Some((_, n)) = PROTECTED_OIDS.iter().find(|(o, _)| oid == *o) {
+        return Some(DirError::Unwilling(format!(
+            "{oid} is {n}: use the attribute name {n}"
+        )));
+    }
     let (base, _) = name.split_once(';')?;
     let base = base.trim();
     (base.eq_ignore_ascii_case("userPassword")
@@ -1232,14 +1250,6 @@ impl Directory {
         }
     }
 
-    /// A login that matched a hash migrated from another directory replaces it with Argon2id
-    /// (recorded in history as `cn=talaan`). Best effort: a replica or follower cannot write and
-    /// leaves it for a login on the writer.
-    /// After a successful login, replace a hash from another directory (legacy scheme) or an
-    /// Argon2id hash weaker than the configured cost with a new one. Through the normal write
-    /// path (replicated; on a cluster follower it isn't applied, and a later login on the leader
-    /// does it), only if the value is unchanged meanwhile, and never failing the login: the
-    /// outcome goes to `Observer::password_upgrade`.
     /// Whether `pw` verifies against one of `dn`'s stored passwords (busy when the gate is full).
     fn matches_stored(&self, dn: &str, pw: &str) -> Result<bool, DirError> {
         let Some(e) = self.store.get(dn)? else {
@@ -1256,6 +1266,11 @@ impl Directory {
         Ok(false)
     }
 
+    /// After a successful login, replace a hash from another directory (legacy scheme) or one
+    /// `password::needs_rehash` flags (an Argon2id cost other than the configured one) with a new
+    /// hash, recorded in history as `cn=talaan`. Only on the member that writes (a replica or
+    /// follower leaves it for a login there), only if the value is unchanged meanwhile, and never
+    /// failing the login: the outcome goes to `Observer::password_upgrade`.
     fn upgrade_legacy_hash(&self, dn: &str, pw: &str) {
         // Only where writes are made: a follower's write would be forwarded on every login.
         if self.ensure_writable().is_err() {
