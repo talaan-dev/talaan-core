@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-03
+
 ### Added
 - `Observer::login(protocol, result)`: every login with a password is counted once, whatever the path, so failed
   logins over HTTP (the API, SCIM, the web UI, MCP, the API gateway's forward-auth) are visible, not only once an
