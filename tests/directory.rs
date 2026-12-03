@@ -3387,6 +3387,7 @@ fn logins_are_counted_with_their_transport() {
             "http plain success",
         ]
     );
+}
 
 #[test]
 fn imported_hashes_are_not_resets_even_with_must_change_after_reset() {
