@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-12-03
+
 ### Added
 - **Must change at next login**, behind `with_enforce_must_change(true)` (off by default: `pwdReset` stays an
   ordinary attribute, so nothing changes on update, also for entries imported with a stale `pwdReset: TRUE`). When
