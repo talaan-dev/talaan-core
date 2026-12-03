@@ -20,6 +20,10 @@ All notable changes to this project are documented here. The format follows
   `with_must_change_after_reset(true)` marks every password someone other than the user sets, LDAP and SCIM
   provisioning included. `must_change_password(dn)` tells a UI to go straight to the change form, and
   `must_change_enforced()` whether to offer the option. `pwdReset` takes TRUE or FALSE.
+- `WriteOp::PasswordModify` gains `must_change` (`#[serde(default)]`): a reset made on a cluster follower is
+  forwarded with the real principal, so the leader checks the rights, the policy and the hashing with its own
+  current state (Patrick). During a rolling upgrade, an older leader ignores the field (the reset then doesn't mark
+  the account); code that builds `WriteOp::PasswordModify` itself adds `must_change: false`.
 
 ## [0.4.10] - 2026-12-03
 

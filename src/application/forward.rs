@@ -34,6 +34,11 @@ pub enum WriteOp {
         target: Option<String>,
         old: Option<String>,
         new: Option<String>,
+        /// A reset that requires a change at the next login (`Directory::reset_password`).
+        /// Defaulted, so members of different versions still understand each other: an older
+        /// leader ignores it (the reset then doesn't mark the account).
+        #[serde(default)]
+        must_change: bool,
     },
 }
 

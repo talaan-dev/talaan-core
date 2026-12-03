@@ -1545,11 +1545,25 @@ fn a_follower_forwards_writes_to_the_leader() {
         leader: false,
     });
     let fwd = Arc::new(ToLeader(OnceLock::new()));
+    // A delegated helpdesk may reset passwords in ou=people (for the forwarded reset below).
+    let helpdesk = || {
+        vec![
+            AclRule::new(
+                "ou=people,dc=x",
+                "group:cn=helpdesk,ou=groups,dc=x",
+                &["read", "write"],
+                None,
+            )
+            .unwrap(),
+        ]
+    };
     let mk = |toy: Arc<Toy>| {
         let store = Arc::new(MemStore::default());
         let d = Directory::new(store.clone(), vec![], "dc=x", "cn=admin,dc=x", ADMIN_PW)
             .unwrap()
-            .with_consensus(toy);
+            .with_consensus(toy)
+            .with_acl(helpdesk(), true)
+            .with_enforce_must_change(true);
         (store, d)
     };
     let (ls, leader) = mk(leader_toy.clone());
@@ -1621,6 +1635,64 @@ fn a_follower_forwards_writes_to_the_leader() {
         },
     );
     assert!(matches!(again, Err(DirError::Referral(_))), "{again:?}");
+
+    // A helpdesk reset on the follower goes to the leader as Password Modify with the real
+    // principal: the leader checks the rights and hashes it as a non-admin, so a value that
+    // looks like a weak hash is stored as an Argon2 hash of that text (Patrick), and pwdReset
+    // is set in the same write.
+    follower.add(&admin(), person("hd")).unwrap();
+    follower.add(&admin(), person("vic")).unwrap();
+    follower
+        .add(
+            &admin(),
+            Entry::new("cn=helpdesk,ou=groups,dc=x")
+                .with("objectClass", &["groupOfNames"])
+                .with("member", &["uid=hd,ou=people,dc=x"]),
+        )
+        .unwrap();
+    let c = Client::default();
+    let hd = follower
+        .bind(&c, "uid=hd,ou=people,dc=x", "hd-password")
+        .unwrap();
+    let vic = "uid=vic,ou=people,dc=x";
+    assert_eq!(
+        follower
+            .reset_password(&hd, vic, Some("{SSHA}weak-looking-1"), true)
+            .unwrap(),
+        None
+    );
+    let stored = ls.get(vic).unwrap().unwrap();
+    assert!(
+        stored
+            .first("userPassword")
+            .unwrap()
+            .starts_with("{ARGON2}"),
+        "{stored:?}"
+    );
+    assert_eq!(stored.first("pwdReset"), Some("TRUE"));
+    assert!(follower.must_change_password(vic) && leader.must_change_password(vic));
+    let v = follower.bind(&c, vic, "{SSHA}weak-looking-1").unwrap();
+    assert!(
+        follower
+            .search(&v, "dc=x", Scope::Sub, &all(), &[], None)
+            .unwrap_err()
+            .is_password_change_required()
+    );
+    // Without the right, the leader refuses (vic can't reset hd).
+    follower
+        .password_modify(
+            &c,
+            &v,
+            None,
+            Some("{SSHA}weak-looking-1"),
+            Some("vics-own-new-1"),
+        )
+        .unwrap();
+    let v = follower.bind(&c, vic, "vics-own-new-1").unwrap();
+    assert!(matches!(
+        follower.reset_password(&v, "uid=hd,ou=people,dc=x", Some("hd-reset-new-1"), false),
+        Err(DirError::InsufficientAccess)
+    ));
 
     // Without a forwarder, a follower still refers.
     assert!(matches!(

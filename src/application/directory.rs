@@ -911,12 +911,14 @@ impl Directory {
                 target,
                 old,
                 new,
+                must_change,
             } => WriteResult::Password(self.password_modify_here(
                 &client,
                 who,
                 target.as_deref(),
                 old.as_deref(),
                 new.as_deref(),
+                must_change,
             )?),
         };
         Ok((res, self.store.head()?))
@@ -2632,10 +2634,11 @@ impl Directory {
             target: target.map(str::to_string),
             old: old.map(str::to_string),
             new: new.map(str::to_string),
+            must_change: false,
         })? {
             return r.password();
         }
-        self.password_modify_here(c, who, target, old, new)
+        self.password_modify_here(c, who, target, old, new, false)
     }
 
     fn password_modify_here(
@@ -2645,8 +2648,14 @@ impl Directory {
         target: Option<&str>,
         old: Option<&str>,
         new: Option<&str>,
+        must_change: bool,
     ) -> Result<Option<String>, DirError> {
         self.ensure_writable()?;
+        if must_change && !self.enforce_must_change {
+            return Err(DirError::Unwilling(
+                "must change at next login is off on this server".into(),
+            ));
+        }
         let norm = match target {
             Some(t) => dn::normalize(&self.login_dn(t))?,
             None if *who == Principal::Anonymous => {
@@ -2674,11 +2683,11 @@ impl Directory {
             return Err(DirError::InsufficientAccess);
         }
         let (pw, generated) = self.new_password_value(who, &norm, new)?;
-        self.modify(
-            &Principal::Admin(who.dn().to_string()),
-            &norm,
-            &[Modification::Replace("userPassword".into(), vec![pw])],
-        )?;
+        let mut mods = vec![Modification::Replace("userPassword".into(), vec![pw])];
+        if must_change {
+            mods.push(Modification::Replace(PWD_RESET.into(), vec!["TRUE".into()]));
+        }
+        self.modify(&Principal::Admin(who.dn().to_string()), &norm, &mods)?;
         Ok(generated)
     }
 
@@ -2738,23 +2747,19 @@ impl Directory {
                 "to change your own password, give the current one (Password Modify)".into(),
             ));
         }
-        if !self.allows(who, Right::Write, &norm, Some("userPassword")) {
-            return Err(DirError::InsufficientAccess);
+        // A Password Modify with the real principal: on a follower it's forwarded as is, so the
+        // leader checks the rights, the policy and the hashing with its own current state.
+        let c = Client::default();
+        if let Some(r) = self.forward_if_follower(who, || WriteOp::PasswordModify {
+            client: c,
+            target: Some(norm.clone()),
+            old: None,
+            new: new.map(str::to_string),
+            must_change,
+        })? {
+            return r.password();
         }
-        if must_change && !self.enforce_must_change {
-            return Err(DirError::Unwilling(
-                "must change at next login is off on this server".into(),
-            ));
-        }
-        let (pw, generated) = self.new_password_value(who, &norm, new)?;
-        let mut mods = vec![Modification::Replace("userPassword".into(), vec![pw])];
-        if must_change {
-            mods.push(Modification::Replace(PWD_RESET.into(), vec!["TRUE".into()]));
-        }
-        // As the admin, like Password Modify: the rights were checked above; on a follower the
-        // modify is forwarded to the leader as one write.
-        self.modify(&Principal::Admin(who.dn().to_string()), &norm, &mods)?;
-        Ok(generated)
+        self.password_modify_here(&c, who, Some(&norm), None, new, must_change)
     }
 }
 
