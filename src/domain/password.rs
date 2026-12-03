@@ -789,11 +789,13 @@ pub struct PasswordPolicy {
     pub forbid_uid: bool,
 }
 
+/// The default accepts what 0.4.9 did (any non-empty password), so a 0.4.x update changes nothing;
+/// the Talaan 0.6.0 binary sets 8 and 1024 from its `[password]` section.
 impl Default for PasswordPolicy {
     fn default() -> Self {
         Self {
-            min_length: 8,
-            max_length: 1024,
+            min_length: 1,
+            max_length: usize::MAX,
             require_classes: 0,
             forbid_uid: false,
         }
@@ -929,6 +931,10 @@ mod policy_tests {
             .is_err()
         );
         assert!(PasswordPolicy::default().validate().is_ok());
+        // 0.4.x compatibility: the default refuses nothing 0.4.9 accepted.
+        let d = PasswordPolicy::default();
+        assert!(d.check("x", &["x".into()]).is_ok());
+        assert!(d.check(&"y".repeat(5000), &[]).is_ok());
     }
 
     #[test]

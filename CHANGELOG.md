@@ -6,28 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-12-03
+
 ### Added
 - **Password policy**: `Directory::with_password_policy(PasswordPolicy { min_length, max_length, require_classes,
-  forbid_uid })` (defaults 8, 1024, 0, false), read back with `password_policy()` for a form that shows its rules.
+  forbid_uid })`, read back with `password_policy()` for a form that shows its rules.
   Every new plain-text password must meet it, on every path (Password Modify, LDAP add and modify, SCIM, the web
   UI), the admin's resets and provisioning included; a refusal is `AttributeError("password policy: …")`, LDAP
   constraintViolation (19), naming the rule, never the password. Lengths count characters, not bytes; passwords
   aren't normalized. `require_classes` counts ASCII lowercase, uppercase, digits and everything else; `forbid_uid`
   refuses a password containing the entry's uid, cn or mail local part (each of 3+ characters, any case). A password
   the server generates meets it (or, if the policy can't be met by one, the request is refused). A hash the admin
-  imports is exempt. `max_length` is at least 8 and at least `min_length`.
+  imports is exempt. `max_length` is at least 8 and at least `min_length`. The default (1 character, no maximum, no
+  classes, no name check) accepts what 0.4.9 did, so updating within 0.4.x refuses nothing new; Talaan 0.6.0 sets
+  8 and 1024 from its `[password]` section.
 - **A stronger Argon2id cost**: `password::configure_argon2(Argon2Cost { m_kib, t, p })`, set once before the first
   password is hashed. It can only be raised: below 19456 KiB / 2 iterations / 1 lane (parallelism) it's refused, and
   above 1 GiB / 10 / 16 too. Old hashes keep working; one made with a weaker cost is re-made at the user's next
   successful login, through the normal write path and never failing the login
   (`Observer::password_upgrade(outcome)`). That changes the stored password, so the user's other web sessions end
   once.
-
-### Changed
-- **New passwords need 8 characters on every path.** The default `min_length` (8) now applies to SCIM and LDAP
-  provisioning and to admin resets too, which accepted any length before; a provisioning tool that sets short
-  initial passwords now gets LDAP constraintViolation (19) / SCIM 400. Give it longer passwords, let the server
-  generate one (Password Modify without a new password), or lower `min_length` (at least 1).
 
 ### Security
 - A stored or imported `{ARGON2}` hash asking for more than 1 GiB, 10 iterations or 16 lanes (parallelism) is
