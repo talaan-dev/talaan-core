@@ -113,6 +113,10 @@ pub trait Observer: Send + Sync {
     /// an Argon2id hash weaker than the configured cost). `outcome`: upgraded, busy (left for a
     /// later login), changed_meanwhile or failed (e.g. a cluster follower). Never fails the login.
     fn password_upgrade(&self, _outcome: &str) {}
+    /// A login whose stored hash was never checked: `over_budget` (it needs more memory than the
+    /// password checks are budgeted for, or more than the caps). The login fails like a wrong
+    /// password; `Directory::with_warnings` gets a message naming the account.
+    fn password_check_skipped(&self, _reason: &str) {}
 }
 
 /// An observer that records nothing, for builds without metrics.

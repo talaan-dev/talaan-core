@@ -359,8 +359,19 @@ fn stored_cost(phc: &PasswordHash) -> Option<Argon2Cost> {
     })
 }
 
-/// Whether an `{ARGON2}` value is within [`Argon2Cost::MAX`] (anything else: true). An import
-/// over it is refused, and it would never verify.
+/// Why a stored `{ARGON2}` hash is never checked, for the server's warning: its cost and the
+/// memory budget (`gate size × configured memory`, KiB). `None` when it is checked.
+pub fn over_budget(stored: &str) -> Option<(Argon2Cost, u64)> {
+    let c = PasswordHash::new(stored.strip_prefix(PREFIX)?)
+        .ok()
+        .and_then(|h| stored_cost(&h))?;
+    let budget = gate().max as u64 * u64::from(argon2_cost().m_kib);
+    (!c.within_max() || weight(&c).is_none()).then_some((c, budget))
+}
+
+/// Whether an `{ARGON2}` value can be checked here (anything else: true): within
+/// [`Argon2Cost::MAX`] and, with a configured cost, within the memory budget. An import that
+/// isn't is refused, and it would never verify.
 pub fn within_cost_limits(stored: &str) -> bool {
     let Some(phc) = stored.strip_prefix(PREFIX) else {
         return true;

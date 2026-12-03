@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **A login whose stored hash is never checked is no longer silent**: when a stored `{ARGON2}` hash needs more
+  memory than the password checks are budgeted for (or more than the caps), the failed login is counted
+  (`Observer::password_check_skipped("over_budget")`) and, with `Directory::with_warnings(sink)`, the sink gets a
+  message naming the account, the hash's cost and the budget, and the fix (raise `argon2_memory_kib` or
+  `max_concurrent_hashes`, or reset the password). At most one message per account every 10 minutes. Both are
+  additive: without a sink nothing is logged, and an observer written for 0.4.13 is unaffected.
+
 ## [0.4.13] - 2026-12-04
 
 ### Security
