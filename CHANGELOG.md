@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.14] - 2026-12-04
+
 ### Added
 - **A login whose stored hash is never checked is no longer silent**: when a stored `{ARGON2}` hash needs more
   memory than the password checks are budgeted for (or more than the caps), the failed login is counted
