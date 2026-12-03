@@ -3612,3 +3612,61 @@ fn protected_attributes_by_oid_are_refused_and_old_values_stay_hidden() {
         .unwrap();
     assert!(store.get(ora).unwrap().unwrap().get("2.5.4.35").is_none());
 }
+
+/// Counts `Observer::password_check_skipped`.
+#[derive(Default)]
+struct Skipped(Mutex<Vec<String>>);
+impl talaan_core::Observer for Skipped {
+    fn password_check_skipped(&self, reason: &str) {
+        self.0.lock().unwrap().push(reason.to_string());
+    }
+}
+
+#[test]
+fn a_hash_too_costly_to_check_is_counted_and_warned_about() {
+    // Kyle: a login failing silently like a wrong password is a support trap.
+    let seen = Arc::new(Skipped::default());
+    let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let w = warnings.clone();
+    let (store, d) = dir_with(|d| {
+        d.with_observer(seen.clone())
+            .with_warnings(Arc::new(move |m: &str| {
+                w.lock().unwrap().push(m.to_string())
+            }))
+    });
+    d.add(&admin(), person("ted")).unwrap();
+    let ted = "uid=ted,ou=people,dc=x";
+    // Imported before the caps: t=11 is over them, so it's never checked.
+    let mut e = store.get(ted).unwrap().unwrap();
+    e.set(
+        "userPassword",
+        vec!["{ARGON2}$argon2id$v=19$m=19456,t=11,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g".into()],
+    );
+    store
+        .import(&DirectoryEvent {
+            seq: store.head().unwrap() + 1,
+            at_ms: 1,
+            actor: "cn=admin,dc=x".into(),
+            dn: ted.into(),
+            kind: EventKind::Modified,
+            entry: Some(e),
+            from: None,
+        })
+        .unwrap();
+    let c = Client::default();
+    assert!(d.bind(&c, ted, "whatever").is_err());
+    assert!(d.bind(&c, ted, "whatever").is_err());
+    // Counted every time, warned once per account (rate-limited).
+    assert_eq!(*seen.0.lock().unwrap(), ["over_budget", "over_budget"]);
+    let got = warnings.lock().unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(
+        got[0].contains(ted) && got[0].contains("t=11") && got[0].contains("reset this password"),
+        "{}",
+        got[0]
+    );
+    // A normal wrong password warns about nothing.
+    d.add(&admin(), person("uma")).unwrap();
+    assert!(d.bind(&c, "uid=uma,ou=people,dc=x", "wrong").is_err());
+    assert_eq!(seen.0.lock().unwrap().len(), 2);
+}

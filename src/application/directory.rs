@@ -99,6 +99,9 @@ impl Transport {
     }
 }
 
+/// Where operator warnings go (see [`Directory::with_warnings`]), e.g. into the server's log.
+pub type WarningSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Which point in history a read sees.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AsOf {
@@ -223,6 +226,9 @@ pub struct Directory {
     admin_only_account_state: bool,
     /// `pwdReset: TRUE` holds the user back until they change their password (see `with_enforce_must_change`).
     enforce_must_change: bool,
+    /// Where operator warnings go (see `with_warnings`), and when each account last warned.
+    warnings: Option<WarningSink>,
+    warned: Mutex<std::collections::HashMap<String, u64>>,
     /// Every password someone else sets marks the account `pwdReset` (see `with_must_change_after_reset`).
     must_change_after_reset: bool,
     acl: Acl,
@@ -618,6 +624,8 @@ impl Directory {
             api_token: None,
             password_policy: password::PasswordPolicy::default(),
             admin_only_account_state: true,
+            warnings: None,
+            warned: Mutex::new(std::collections::HashMap::new()),
             enforce_must_change: false,
             must_change_after_reset: false,
             acl: Acl {
@@ -682,6 +690,43 @@ impl Directory {
     pub fn with_enforce_must_change(mut self, on: bool) -> Self {
         self.enforce_must_change = on;
         self
+    }
+
+    /// Operator warnings (e.g. into the server's log): a login whose stored hash is never checked
+    /// because it needs more memory than the password checks are budgeted for. At most one per
+    /// account every 10 minutes.
+    pub fn with_warnings(mut self, f: WarningSink) -> Self {
+        self.warnings = Some(f);
+        self
+    }
+
+    /// A stored hash the login couldn't check: count it, and warn (rate-limited per account).
+    fn report_skipped_hashes(&self, dn: &str, hashes: &[String]) {
+        let Some((c, budget)) = hashes.iter().find_map(|h| password::over_budget(h)) else {
+            return;
+        };
+        self.observer.password_check_skipped("over_budget");
+        let Some(warn) = &self.warnings else {
+            return;
+        };
+        let now = (self.clock)();
+        {
+            let mut w = self.warned.lock().unwrap_or_else(|e| e.into_inner());
+            if w.get(dn).is_some_and(|t| now.saturating_sub(*t) < 600_000) {
+                return;
+            }
+            if w.len() >= 1024 {
+                w.clear(); // bounded: forget the oldest burst rather than grow
+            }
+            w.insert(dn.to_string(), now);
+        }
+        warn(&format!(
+            "password check skipped for {dn}: its stored hash needs m={} KiB, t={}, p={}, over the \
+             password-check budget of {budget} KiB (limits.max_concurrent_hashes × [password] \
+             argon2_memory_kib; caps 1 GiB, t=10, p=16); the login fails like a wrong password. \
+             Raise [password] argon2_memory_kib or limits.max_concurrent_hashes, or reset this password",
+            c.m_kib, c.t, c.p
+        ));
     }
 
     /// Whether must-change is enforced here, so a UI offers "must change at next login".
@@ -1149,6 +1194,9 @@ impl Directory {
                         matched = true;
                         break;
                     }
+                }
+                if !matched && let Some(e) = &entry {
+                    self.report_skipped_hashes(&dn::normalize(&e.dn)?, &hashes);
                 }
             }
             let usable = entry.as_ref().is_some_and(|e| {
