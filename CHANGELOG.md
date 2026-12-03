@@ -17,10 +17,11 @@ All notable changes to this project are documented here. The format follows
   the server generates meets it (or, if the policy can't be met by one, the request is refused). A hash the admin
   imports is exempt. `max_length` is at least 8 and at least `min_length`.
 - **A stronger Argon2id cost**: `password::configure_argon2(Argon2Cost { m_kib, t, p })`, set once before the first
-  password is hashed. It can only be raised: below 19456 KiB / 2 iterations / 1 lane it's refused, and above 1 GiB /
-  10 / 16 too. Old hashes keep working; one made with a weaker cost is re-made at the user's next successful login,
-  through the normal write path and never failing the login (`Observer::password_upgrade(outcome)`). That changes
-  the stored password, so the user's other web sessions end once.
+  password is hashed. It can only be raised: below 19456 KiB / 2 iterations / 1 lane (parallelism) it's refused, and
+  above 1 GiB / 10 / 16 too. Old hashes keep working; one made with a weaker cost is re-made at the user's next
+  successful login, through the normal write path and never failing the login
+  (`Observer::password_upgrade(outcome)`). That changes the stored password, so the user's other web sessions end
+  once.
 
 ### Changed
 - **New passwords need 8 characters on every path.** The default `min_length` (8) now applies to SCIM and LDAP
@@ -29,9 +30,9 @@ All notable changes to this project are documented here. The format follows
   generate one (Password Modify without a new password), or lower `min_length` (at least 1).
 
 ### Security
-- A stored or imported `{ARGON2}` hash asking for more than 1 GiB, 10 iterations or 16 lanes is refused on import
-  and never verified (nothing is allocated for it), so one hostile or mistaken hash can't make every login to that
-  account allocate gigabytes (found by Patrick).
+- A stored or imported `{ARGON2}` hash asking for more than 1 GiB, 10 iterations or 16 lanes (parallelism) is
+  refused on import and never verified (nothing is allocated for it), so one hostile or mistaken hash can't make
+  every login to that account allocate gigabytes (found by Patrick).
 
 ## [0.4.9] - 2026-12-03
 
