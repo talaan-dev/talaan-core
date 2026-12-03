@@ -1240,7 +1240,27 @@ impl Directory {
     /// path (replicated; on a cluster follower it isn't applied, and a later login on the leader
     /// does it), only if the value is unchanged meanwhile, and never failing the login: the
     /// outcome goes to `Observer::password_upgrade`.
+    /// Whether `pw` verifies against one of `dn`'s stored passwords (busy when the gate is full).
+    fn matches_stored(&self, dn: &str, pw: &str) -> Result<bool, DirError> {
+        let Some(e) = self.store.get(dn)? else {
+            return Ok(false);
+        };
+        for h in e.get("userPassword").unwrap_or(&[]) {
+            if password::try_verify(pw, h).map_err(|_| DirError::Throttled {
+                reason: "too many password checks at once; try again".into(),
+                retry_ms: 1000,
+            })? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn upgrade_legacy_hash(&self, dn: &str, pw: &str) {
+        // Only where writes are made: a follower's write would be forwarded on every login.
+        if self.ensure_writable().is_err() {
+            return;
+        }
         let legacy =
             |h: &String| password::scheme(h).is_some_and(|s| s.legacy) || password::needs_rehash(h);
         let Ok(Some(e)) = self.store.get(dn) else {
@@ -2358,6 +2378,15 @@ impl Directory {
         let mut entry = self.store.get(&norm)?.ok_or(DirError::NoSuchObject)?;
         let before = entry.clone();
         let (rattr, rval) = dn::rdn(&entry.dn).ok_or(DirError::InvalidDn)?;
+        // The names a new password may not contain, as this modify leaves the entry (a new uid
+        // in the same modify counts).
+        let names = {
+            let mut after = entry.clone();
+            for m in mods {
+                let _ = after.apply(m);
+            }
+            own_names(&after)
+        };
         for m in mods {
             let m = match m {
                 Modification::Add(n, v) if n.eq_ignore_ascii_case("userpassword") => {
@@ -2367,7 +2396,7 @@ impl Directory {
                             v.clone(),
                             matches!(who, Principal::Admin(_)),
                             &self.password_policy,
-                            &own_names(&entry),
+                            &names,
                         )?,
                     )
                 }
@@ -2378,7 +2407,7 @@ impl Directory {
                             v.clone(),
                             matches!(who, Principal::Admin(_)),
                             &self.password_policy,
-                            &own_names(&entry),
+                            &names,
                         )?,
                     )
                 }
@@ -2746,6 +2775,19 @@ impl Directory {
                 ));
             };
             self.bind_via(c, "password_change", &norm, o)?;
+            // After a reset, the change must be a real one: not the password they were given.
+            if let Some(n) = new
+                && self.must_change_password(&norm)
+                && (n == o || self.matches_stored(&norm, n)?)
+            {
+                return Err(DirError::AttributeError(
+                    "password policy: choose a new password, not the one you were given".into(),
+                ));
+            }
+        } else {
+            // On the leader too (a forwarded reset): someone who must change their own password
+            // first can't set anyone else's.
+            self.ensure_no_pending_change(who)?;
         }
         if !self.allows(who, Right::Write, &norm, Some("userPassword")) {
             return Err(DirError::InsufficientAccess);

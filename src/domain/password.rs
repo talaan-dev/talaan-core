@@ -68,13 +68,14 @@ static WAITED: AtomicU64 = AtomicU64::new(0);
 static TIMED_OUT: AtomicU64 = AtomicU64::new(0);
 static REJECTED: AtomicU64 = AtomicU64::new(0);
 
-/// Releases the slot when dropped, also when the check panics.
-struct Permit<'a>(&'a Gate);
+/// Releases its slots when dropped, also when the check panics.
+struct Permit<'a>(&'a Gate, usize);
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        self.0.lock().busy -= 1;
-        self.0.freed.notify_one();
+        self.0.lock().busy -= self.1;
+        // All: a light check may fit where the next heavy one doesn't.
+        self.0.freed.notify_all();
     }
 }
 
@@ -98,10 +99,11 @@ impl Gate {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A slot, waiting at most `self.wait` (or forever with `None`).
-    fn acquire(&self, bounded: bool) -> Result<Permit<'_>, Busy> {
+    /// `w` slots (a check's memory in units of the configured cost), waiting at most `self.wait`
+    /// (or forever when not `bounded`). `w` is at most `self.max` (see `weight`).
+    fn acquire(&self, bounded: bool, w: usize) -> Result<Permit<'_>, Busy> {
         let mut st = self.lock();
-        if st.busy >= self.max {
+        if st.busy + w > self.max {
             if bounded && st.waiting >= self.queue {
                 REJECTED.fetch_add(1, Ordering::Relaxed);
                 return Err(Busy);
@@ -109,7 +111,7 @@ impl Gate {
             WAITED.fetch_add(1, Ordering::Relaxed);
             st.waiting += 1;
             let deadline = std::time::Instant::now() + self.wait;
-            while st.busy >= self.max {
+            while st.busy + w > self.max {
                 if !bounded {
                     st = self.freed.wait(st).unwrap_or_else(|e| e.into_inner());
                     continue;
@@ -128,19 +130,27 @@ impl Gate {
             }
             st.waiting -= 1;
         }
-        st.busy += 1;
-        Ok(Permit(self))
+        st.busy += w;
+        Ok(Permit(self, w))
     }
 
     fn try_run<T>(&self, f: impl FnOnce() -> T) -> Result<T, Busy> {
-        let _permit = self.acquire(true)?;
-        Ok(f())
+        self.try_run_weighted(1, f)
     }
 
     fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.run_weighted(1, f)
+    }
+
+    fn try_run_weighted<T>(&self, w: usize, f: impl FnOnce() -> T) -> Result<T, Busy> {
+        let _permit = self.acquire(true, w)?;
+        Ok(f())
+    }
+
+    fn run_weighted<T>(&self, w: usize, f: impl FnOnce() -> T) -> T {
         let _permit = self
-            .acquire(false)
-            .expect("an unbounded wait always gets a slot");
+            .acquire(false, w)
+            .expect("an unbounded wait always gets its slots");
         f()
     }
 }
@@ -325,6 +335,20 @@ pub fn argon2_cost() -> Argon2Cost {
     *COST.get().unwrap_or(&Argon2Cost::MIN)
 }
 
+/// How many gate slots checking a hash of cost `c` takes: its memory in units of the configured
+/// cost's, so the checks running at once never hold more than the gate's size times the
+/// configured memory (what the server budgets for at start-up). `None`: more than the whole gate,
+/// so it's never checked (and an import of it is refused). Without `configure_argon2` (as up to
+/// 0.4.12) nothing is refused: a big hash only waits for the whole gate.
+fn weight(c: &Argon2Cost) -> Option<usize> {
+    let w = c.m_kib.div_ceil(argon2_cost().m_kib).max(1) as usize;
+    let max = gate().max;
+    match COST.get() {
+        Some(_) if w > max => None,
+        _ => Some(w.min(max)),
+    }
+}
+
 /// The cost a stored `{ARGON2}` hash was made with, without hashing anything.
 fn stored_cost(phc: &PasswordHash) -> Option<Argon2Cost> {
     let p = Params::try_from(phc).ok()?;
@@ -344,7 +368,7 @@ pub fn within_cost_limits(stored: &str) -> bool {
     PasswordHash::new(phc)
         .ok()
         .and_then(|h| stored_cost(&h))
-        .is_some_and(|c| c.within_max())
+        .is_some_and(|c| c.within_max() && weight(&c).is_some())
 }
 
 /// An `{ARGON2}` hash made with a weaker cost than the configured one: re-hash it at the next
@@ -354,7 +378,12 @@ pub fn needs_rehash(stored: &str) -> bool {
         .strip_prefix(PREFIX)
         .and_then(|phc| PasswordHash::new(phc).ok())
         .and_then(|h| stored_cost(&h))
-        .is_some_and(|c| c.weaker_than(&argon2_cost()))
+        .is_some_and(|c| match COST.get() {
+            // Configured: every hash is brought to that cost, a stronger one too (its memory is
+            // over what each check is budgeted for).
+            Some(cfg) => c != *cfg,
+            None => c.weaker_than(&argon2_cost()),
+        })
 }
 
 fn argon2_hash(plain: &str) -> String {
@@ -374,21 +403,24 @@ pub fn try_hash(plain: &str) -> Result<String, Busy> {
     gate().try_run(|| argon2_hash(plain))
 }
 
-fn check(plain: &str, stored: &str, run: impl FnOnce(&dyn Fn() -> bool) -> bool) -> bool {
+fn check(plain: &str, stored: &str, run: impl FnOnce(usize, &dyn Fn() -> bool) -> bool) -> bool {
     let Some(phc) = stored.strip_prefix(PREFIX) else {
         #[cfg(feature = "legacy-hashes")]
-        return run(&|| legacy::verify(plain.as_bytes(), stored));
+        return run(1, &|| legacy::verify(plain.as_bytes(), stored));
         #[cfg(not(feature = "legacy-hashes"))]
         return false;
     };
     let Ok(h) = PasswordHash::new(phc) else {
         return false;
     };
-    // Over the ceiling: never verified, and nothing is allocated for it.
-    if !stored_cost(&h).is_some_and(|c| c.within_max()) {
+    // Over the ceiling, or more memory than the gate holds: never verified, nothing allocated.
+    let Some(w) = stored_cost(&h)
+        .filter(|c| c.within_max())
+        .and_then(|c| weight(&c))
+    else {
         return false;
-    }
-    run(&|| {
+    };
+    run(w, &|| {
         Argon2::default()
             .verify_password(plain.as_bytes(), &h)
             .is_ok()
@@ -397,13 +429,13 @@ fn check(plain: &str, stored: &str, run: impl FnOnce(&dyn Fn() -> bool) -> bool)
 
 /// Constant-time check against a stored value. Unknown schemes never verify.
 pub fn verify(plain: &str, stored: &str) -> bool {
-    check(plain, stored, |f| gate().run(f))
+    check(plain, stored, |w, f| gate().run_weighted(w, f))
 }
 
 /// [`verify`], or [`Busy`] when the gate stays full.
 pub fn try_verify(plain: &str, stored: &str) -> Result<bool, Busy> {
     let mut busy = false;
-    let ok = check(plain, stored, |f| match gate().try_run(f) {
+    let ok = check(plain, stored, |w, f| match gate().try_run_weighted(w, f) {
         Ok(v) => v,
         Err(Busy) => {
             busy = true;

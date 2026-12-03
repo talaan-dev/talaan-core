@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- **Password checks stay within the memory the server budgets for** (security review MEDIUM-1). Each check holds
+  gate slots in proportion to its hash's memory (in units of the configured cost), so the checks running at once
+  never hold more than the gate's size times `argon2_memory_kib`. With `configure_argon2`, a stored or imported
+  `{ARGON2}` hash needing more memory than the whole gate is refused on import and never checked (nothing is
+  allocated): one imported 1 GiB hash can no longer make a few wrong binds allocate gigabytes. Such hashes are also
+  re-made at the configured cost at the next login, a stronger one too, not only a weaker one. Without
+  `configure_argon2` (as up to 0.4.12) nothing is refused or re-made: a big hash only waits for the whole gate.
+- **After a reset, the change must be a real one** (MEDIUM-2): with `with_enforce_must_change`, a user whose
+  password must change can't set the password they were given again (`AttributeError("password policy: …")`, LDAP
+  19), and `pwdReset` stays. Without a pending change, setting the same password again is allowed as before.
+- A reset forwarded by a cluster follower is checked again on the leader: someone who must change their own password
+  first can't set anyone else's (LOW-1).
+
+### Fixed
+- `forbid_uid` checks a new password against the names the whole modify leaves (a `uid` added in the same modify
+  counts), not those before it (LOW-4).
+- A weaker or legacy hash is re-made only on the member that writes: a cluster follower no longer tries it at every
+  login, which also ended the user's other web sessions (LOW-3). Logins that only ever reach followers upgrade once
+  they reach the leader.
+
 ## [0.4.12] - 2026-12-04
 
 ### Added
