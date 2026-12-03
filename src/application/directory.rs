@@ -85,6 +85,18 @@ impl AsOf {
     }
 }
 
+/// The start of the `Unwilling` message for a user who must change their password first
+/// (see [`Directory::with_enforce_must_change`]); [`DirError::is_password_change_required`]
+/// matches it.
+pub const MUST_CHANGE_FIRST: &str = "change your password first";
+
+impl DirError {
+    /// The user's password was reset and must be changed before anything else (LDAP 53).
+    pub fn is_password_change_required(&self) -> bool {
+        matches!(self, DirError::Unwilling(m) if m.starts_with(MUST_CHANGE_FIRST))
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DirError {
     #[error("no such object")]
@@ -175,6 +187,8 @@ pub struct Directory {
     password_policy: password::PasswordPolicy,
     /// Lockout and disable attributes are the configured admin's (see `with_admin_only_account_state`).
     admin_only_account_state: bool,
+    /// `pwdReset: TRUE` holds the user back until they change their password (see `with_enforce_must_change`).
+    enforce_must_change: bool,
     /// Every password someone else sets marks the account `pwdReset` (see `with_must_change_after_reset`).
     must_change_after_reset: bool,
     acl: Acl,
@@ -552,6 +566,7 @@ impl Directory {
             api_token: None,
             password_policy: password::PasswordPolicy::default(),
             admin_only_account_state: true,
+            enforce_must_change: false,
             must_change_after_reset: false,
             acl: Acl {
                 rules: Acl::defaults(),
@@ -604,14 +619,22 @@ impl Directory {
             && !matches!(who, Principal::Admin(_))
     }
 
-    /// Must change at next login, for every password someone other than the user sets (an
-    /// admin or manager reset, LDAP or SCIM provisioning): the entry gets `pwdReset: TRUE`.
-    /// Off by default (as up to 0.4.10); a single reset can still ask for it
-    /// ([`Directory::reset_password`], or `pwdReset: TRUE` written with the new `userPassword`).
-    /// While `pwdReset` is set, the user's bind succeeds but every other operation is refused
-    /// (`Unwilling`, LDAP 53) until they change their own password; the root DSE stays readable.
-    /// The user's own change clears it. `pwdReset` itself is account state: with
-    /// `with_admin_only_account_state`, only the admin writes it directly.
+    /// Must change at next login. On: an entry with `pwdReset: TRUE` (draft-behera's attribute)
+    /// may bind, but every other operation as that user is refused (`Unwilling` starting with
+    /// [`MUST_CHANGE_FIRST`], LDAP 53) until they change their own password, which clears it;
+    /// the root DSE stays readable. A reset asks for it with [`Directory::reset_password`], or
+    /// `pwdReset: TRUE` written with the new `userPassword`. Off by default (as up to 0.4.10):
+    /// `pwdReset` is then an ordinary attribute, so entries imported with a stale one change
+    /// nothing. Only operations made as the user are held back; apps that only check a bind
+    /// still let them in.
+    pub fn with_enforce_must_change(mut self, on: bool) -> Self {
+        self.enforce_must_change = on;
+        self
+    }
+
+    /// With [`Directory::with_enforce_must_change`] on: every password someone other than the
+    /// user sets (an admin or manager reset, LDAP or SCIM provisioning) marks `pwdReset: TRUE`.
+    /// Off by default.
     pub fn with_must_change_after_reset(mut self, on: bool) -> Self {
         self.must_change_after_reset = on;
         self
@@ -620,19 +643,21 @@ impl Directory {
     /// Whether `dn` must change their password before anything else (`pwdReset: TRUE`), so a
     /// UI can go straight to the change form after login.
     pub fn must_change_password(&self, dn: &str) -> bool {
-        dn::normalize(dn)
-            .ok()
-            .and_then(|d| self.store.get(&d).ok().flatten())
-            .is_some_and(|e| pwd_reset_set(&e))
+        self.enforce_must_change
+            && dn::normalize(dn)
+                .ok()
+                .and_then(|d| self.store.get(&d).ok().flatten())
+                .is_some_and(|e| pwd_reset_set(&e))
     }
 
     /// Refuse anything but changing their own password to a user whose password was reset.
     fn ensure_no_pending_change(&self, who: &Principal) -> Result<(), DirError> {
         match who {
-            Principal::User(dn) if self.must_change_password(dn) => Err(DirError::Unwilling(
-                "change your password first: it was reset (e.g. `ldappasswd -A -S`, or the web UI)"
-                    .into(),
-            )),
+            Principal::User(dn) if self.must_change_password(dn) => {
+                Err(DirError::Unwilling(format!(
+                    "{MUST_CHANGE_FIRST}: it was reset (e.g. `ldappasswd -A -S`, or the web UI)"
+                )))
+            }
             _ => Ok(()),
         }
     }
@@ -2176,7 +2201,11 @@ impl Directory {
                     &own_names(&entry),
                 )?,
             );
-            if self.must_change_after_reset && entry.get(PWD_RESET).is_none() && who.dn() != norm {
+            if self.enforce_must_change
+                && self.must_change_after_reset
+                && entry.get(PWD_RESET).is_none()
+                && who.dn() != norm
+            {
                 entry.set(PWD_RESET, vec!["TRUE".into()]);
             }
         }
@@ -2301,7 +2330,7 @@ impl Directory {
                 if n.eq_ignore_ascii_case("userPassword") && !v.is_empty())
         });
         let explicit = mods.iter().any(|m| is_pwd_reset(mod_attr(m)));
-        if password_set && !explicit {
+        if self.enforce_must_change && password_set && !explicit {
             if who.dn() == norm {
                 entry.set(PWD_RESET, vec![]);
             } else if self.must_change_after_reset {
@@ -2706,6 +2735,11 @@ impl Directory {
         }
         if !self.allows(who, Right::Write, &norm, Some("userPassword")) {
             return Err(DirError::InsufficientAccess);
+        }
+        if must_change && !self.enforce_must_change {
+            return Err(DirError::Unwilling(
+                "must change at next login is off on this server".into(),
+            ));
         }
         let (pw, generated) = self.new_password_value(who, &norm, new)?;
         let mut mods = vec![Modification::Replace("userPassword".into(), vec![pw])];

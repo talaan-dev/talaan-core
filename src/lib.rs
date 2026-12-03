@@ -6,8 +6,8 @@ pub mod domain;
 
 pub use application::directory::{
     AS_OF_CONTROL_OID, AsOf, BindPolicy, Client, DirError, Directory, LOCKED_UNTIL, LogPoint,
-    PAGED_RESULTS_OID, PASSWORD_MODIFY_OID, Principal, Rights, STARTTLS_OID, SearchEnd,
-    SearchLimits, Timeline, WHOAMI_OID, Writable,
+    MUST_CHANGE_FIRST, PAGED_RESULTS_OID, PASSWORD_MODIFY_OID, Principal, Rights, STARTTLS_OID,
+    SearchEnd, SearchLimits, Timeline, WHOAMI_OID, Writable,
 };
 pub use application::forward::{Forwarder, WriteOp, WriteResult};
 pub use application::ports::{

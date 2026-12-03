@@ -3105,16 +3105,14 @@ fn a_weaker_argon2_hash_is_remade_at_the_next_login() {
 
 #[test]
 fn a_reset_can_require_a_change_at_the_next_login() {
-    let (_, d) = dir_with(|d| d);
+    let (_, d) = dir_with(|d| d.with_enforce_must_change(true));
     let a = admin();
     let c = Client::default();
     d.add(&a, person("bob")).unwrap();
     let bob = "uid=bob,ou=people,dc=x";
     let unwilling = |r: Result<(), DirError>, what: &str| match r {
-        Err(DirError::Unwilling(m)) => {
-            assert!(m.contains("change your password first"), "{what}: {m}")
-        }
-        other => panic!("{what}: expected Unwilling, got {other:?}"),
+        Err(e) => assert!(e.is_password_change_required(), "{what}: {e:?}"),
+        Ok(()) => panic!("{what}: expected the must-change refusal"),
     };
 
     // A reset without must_change (the default, switch off): nothing changes for Bob.
@@ -3198,7 +3196,10 @@ fn a_reset_can_require_a_change_at_the_next_login() {
 
 #[test]
 fn must_change_after_reset_marks_every_password_someone_else_sets() {
-    let (_, d) = dir_with(|d| d.with_must_change_after_reset(true));
+    let (_, d) = dir_with(|d| {
+        d.with_enforce_must_change(true)
+            .with_must_change_after_reset(true)
+    });
     let a = admin();
     let c = Client::default();
     // Provisioning (an add with a password) and an LDAP modify by the admin both mark it.
@@ -3235,4 +3236,37 @@ fn must_change_after_reset_marks_every_password_someone_else_sets() {
     )
     .unwrap();
     assert!(!d.must_change_password(cy));
+}
+
+#[test]
+fn without_enforcement_pwd_reset_is_an_ordinary_attribute() {
+    // Core's default (0.4.10 behaviour): an imported pwdReset: TRUE changes nothing.
+    let (_, d) = dir_with(|d| d.with_must_change_after_reset(true));
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("dee").with("pwdReset", &["TRUE"]))
+        .unwrap();
+    let dee = "uid=dee,ou=people,dc=x";
+    assert!(!d.must_change_password(dee));
+    let p = d.bind(&c, dee, "dee-password").unwrap();
+    d.search(&p, "dc=x", Scope::Sub, &all(), &[], None).unwrap();
+    // Nothing is marked or cleared, and asking a reset for it says it's off.
+    d.reset_password(&a, dee, Some("reset-pw-dee-1"), false)
+        .unwrap();
+    let e = d
+        .reset_password(&a, dee, Some("reset-pw-dee-2"), true)
+        .unwrap_err();
+    assert!(
+        matches!(&e, DirError::Unwilling(m) if m.contains("is off")),
+        "{e:?}"
+    );
+    assert!(!e.is_password_change_required());
+    d.add(&a, person("eve")).unwrap();
+    let ent = d
+        .search(&a, "uid=eve,ou=people,dc=x", Scope::Base, &all(), &[], None)
+        .unwrap();
+    assert!(
+        ent[0].get("pwdReset").is_none(),
+        "after_reset alone marks nothing"
+    );
 }

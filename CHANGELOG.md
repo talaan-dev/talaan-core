@@ -7,16 +7,19 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
-- **Must change at next login**: `Directory::reset_password(who, target, new, must_change)` sets someone else's
-  password (given, or generated and returned) and, with `must_change`, marks the account `pwdReset: TRUE`
-  (draft-behera's attribute) in the same write. Over LDAP, the admin writes `pwdReset: TRUE` with the new
-  `userPassword`. `with_must_change_after_reset(true)` marks every password someone other than the user sets, LDAP
-  and SCIM provisioning included (off by default, so nothing changes on update). While it's set, the user's bind
-  succeeds, but every other operation (searches included) is refused with `Unwilling` (LDAP unwillingToPerform, 53)
-  until they change their own password (Password Modify with the current one), which clears it; the root DSE stays
-  readable, and the admin and API tokens are never held back. `must_change_password(dn)` tells a UI to go straight
-  to the change form. `pwdReset` takes TRUE or FALSE; with `with_admin_only_account_state`, only the admin writes it
-  directly. An entry imported with `pwdReset: TRUE` (from OpenLDAP's ppolicy) now has the effect it had there.
+- **Must change at next login**, behind `with_enforce_must_change(true)` (off by default: `pwdReset` stays an
+  ordinary attribute, so nothing changes on update, also for entries imported with a stale `pwdReset: TRUE`). When
+  on, an entry with `pwdReset: TRUE` (draft-behera's attribute) may still bind, but every other operation made as
+  that user (searches included) is refused with `Unwilling` starting with `MUST_CHANGE_FIRST` (LDAP
+  unwillingToPerform, 53; `DirError::is_password_change_required()`) until they change their own password (Password
+  Modify with the current one), which clears it. The root DSE stays readable, and the admin and API tokens are never
+  held back. Apps that only check a bind (Gitea, Grafana, SSSD's login) still let the user in. A reset asks for it
+  with `Directory::reset_password(who, target, new, must_change)` (a given or generated password, returned when
+  generated, and `pwdReset: TRUE` in the same write), or over LDAP by writing `pwdReset: TRUE` with the new
+  `userPassword`: whoever may write `pwdReset` (only the admin with `with_admin_only_account_state`, the default).
+  `with_must_change_after_reset(true)` marks every password someone other than the user sets, LDAP and SCIM
+  provisioning included. `must_change_password(dn)` tells a UI to go straight to the change form. `pwdReset` takes
+  TRUE or FALSE.
 
 ## [0.4.10] - 2026-12-03
 
