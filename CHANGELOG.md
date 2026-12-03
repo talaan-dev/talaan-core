@@ -23,9 +23,10 @@ All notable changes to this project are documented here. The format follows
   (userPassword), and the OIDs of `pwdReset`, `pwdAccountLockedTime` and `talaanLockedUntil`, with or without
   `;options` or an `OID.` prefix, are refused in add, modify and rename ("use the attribute name"). By number,
   userPassword was stored in clear text, readable by anyone who could read the entry, and didn't change the
-  password; the others slipped past their rules. A value already stored under `2.5.4.35` is kept out of reads,
+  password; the others were stored but had no effect. A value already stored under `2.5.4.35` is kept out of reads,
   history, the change feed, filters and compare like a password; the admin can still delete it. Writing them by name
-  is unchanged.
+  is unchanged. It stays in the event log and in backups, so treat any such value as disclosed: delete it, and
+  change that user's password. Only the admin or a rule that writes every attribute could store one.
 
 ### Fixed
 - `forbid_uid` checks a new password against the names the whole modify leaves (a `uid` added in the same modify
