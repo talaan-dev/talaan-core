@@ -67,6 +67,7 @@ pub struct Client {
 
 /// How a login arrived, for counting (a fixed set, so metric labels stay bounded).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Transport {
     /// Unencrypted (plain LDAP, or HTTP).
     Plain,
