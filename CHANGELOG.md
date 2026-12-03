@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Must change at next login**, behind `with_enforce_must_change(true)` (off by default: `pwdReset` stays an
+  ordinary attribute, so nothing changes on update, also for entries imported with a stale `pwdReset: TRUE`). When
+  on, an entry with `pwdReset: TRUE` (draft-behera's attribute) may still bind, but every other operation made as
+  that user (searches included) is refused with `Unwilling` starting with `MUST_CHANGE_FIRST` (LDAP
+  unwillingToPerform, 53; `DirError::is_password_change_required()`) until they change their own password (Password
+  Modify with the current one), which clears it. The root DSE stays readable, and the admin and API tokens are never
+  held back. Apps that only check a bind (Gitea, Grafana, SSSD's login) still let the user in. A reset asks for it
+  with `Directory::reset_password(who, target, new, must_change)` (a given or generated password, returned when
+  generated, and `pwdReset: TRUE` in the same write), or over LDAP by writing `pwdReset: TRUE` with the new
+  `userPassword`: whoever may write `pwdReset` (only the admin with `with_admin_only_account_state`, the default). A
+  reset through `reset_password` sets it for anyone allowed to reset that password, even with
+  `with_admin_only_account_state` on: it only adds a restriction to a password they may set anyway. Clearing it
+  stays with the user's own change or the admin. `with_must_change_after_reset(true)` marks every password someone
+  other than the user sets, LDAP and SCIM provisioning included. `must_change_password(dn)` tells a UI to go
+  straight to the change form, and `must_change_enforced()` whether to offer the option. `pwdReset` takes TRUE or
+  FALSE.
+
+### Changed
+- **Source-breaking for code that builds or fully matches `WriteOp::PasswordModify`:** it gains `must_change`
+  (`#[serde(default)]`; add `must_change: false`, or match with `..`). Nothing in Talaan's own crates builds it. A
+  reset made on a cluster follower is forwarded with the real principal, so the leader checks the rights, the policy
+  and the hashing with its own current state (Patrick). During a rolling upgrade, an older leader ignores the field
+  (the reset then doesn't mark the account).
+
 ## [0.4.10] - 2026-12-03
 
 ### Added
