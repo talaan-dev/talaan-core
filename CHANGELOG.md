@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Must change at next login**: `Directory::reset_password(who, target, new, must_change)` sets someone else's
+  password (given, or generated and returned) and, with `must_change`, marks the account `pwdReset: TRUE`
+  (draft-behera's attribute) in the same write. Over LDAP, the admin writes `pwdReset: TRUE` with the new
+  `userPassword`. `with_must_change_after_reset(true)` marks every password someone other than the user sets, LDAP
+  and SCIM provisioning included (off by default, so nothing changes on update). While it's set, the user's bind
+  succeeds, but every other operation (searches included) is refused with `Unwilling` (LDAP unwillingToPerform, 53)
+  until they change their own password (Password Modify with the current one), which clears it; the root DSE stays
+  readable, and the admin and API tokens are never held back. `must_change_password(dn)` tells a UI to go straight
+  to the change form. `pwdReset` takes TRUE or FALSE; with `with_admin_only_account_state`, only the admin writes it
+  directly. An entry imported with `pwdReset: TRUE` (from OpenLDAP's ppolicy) now has the effect it had there.
+
 ## [0.4.10] - 2026-12-03
 
 ### Added

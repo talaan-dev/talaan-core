@@ -3102,3 +3102,137 @@ fn a_weaker_argon2_hash_is_remade_at_the_next_login() {
     d.bind(&Client::default(), bob, "ann-weak-pass-1").unwrap();
     assert_eq!(seen.0.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn a_reset_can_require_a_change_at_the_next_login() {
+    let (_, d) = dir_with(|d| d);
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("bob")).unwrap();
+    let bob = "uid=bob,ou=people,dc=x";
+    let unwilling = |r: Result<(), DirError>, what: &str| match r {
+        Err(DirError::Unwilling(m)) => {
+            assert!(m.contains("change your password first"), "{what}: {m}")
+        }
+        other => panic!("{what}: expected Unwilling, got {other:?}"),
+    };
+
+    // A reset without must_change (the default, switch off): nothing changes for Bob.
+    d.reset_password(&a, bob, Some("plain-reset-1"), false)
+        .unwrap();
+    assert!(!d.must_change_password(bob));
+    let p = d.bind(&c, bob, "plain-reset-1").unwrap();
+    d.search(&p, "dc=x", Scope::Sub, &all(), &[], None).unwrap();
+
+    // A reset asking for it: the bind still succeeds, everything else is refused (LDAP 53).
+    let generated = d.reset_password(&a, "bob", None, true).unwrap().unwrap();
+    assert!(d.must_change_password(bob));
+    let p = d.bind(&c, bob, &generated).unwrap();
+    unwilling(
+        d.search(&p, "dc=x", Scope::Sub, &all(), &[], None)
+            .map(|_| ()),
+        "search",
+    );
+    unwilling(d.compare(&p, bob, "cn", "bob").map(|_| ()), "compare");
+    unwilling(d.history(&p, bob).map(|_| ()), "history");
+    unwilling(
+        d.modify(
+            &p,
+            bob,
+            &[Modification::Replace("sn".into(), vec!["B".into()])],
+        )
+        .map(|_| ()),
+        "modify",
+    );
+    unwilling(
+        d.password_modify(
+            &c,
+            &p,
+            Some("uid=nobody,ou=people,dc=x"),
+            None,
+            Some("x-x-x-x-x-x"),
+        )
+        .map(|_| ()),
+        "someone else's password",
+    );
+    // The root DSE stays readable.
+    d.search(&p, "", Scope::Base, &all(), &[], None).unwrap();
+    // pwdReset is the admin's: Bob can't clear it himself.
+    assert!(
+        d.modify(&p, bob, &[Modification::Delete("pwdReset".into(), vec![])])
+            .is_err()
+    );
+    assert!(d.must_change_password(bob));
+
+    // His own change (with the current password) clears it, in the same write.
+    d.password_modify(&c, &p, None, Some(&generated), Some("bobs-own-new-1"))
+        .unwrap();
+    assert!(!d.must_change_password(bob));
+    let p = d.bind(&c, bob, "bobs-own-new-1").unwrap();
+    d.search(&p, "dc=x", Scope::Sub, &all(), &[], None).unwrap();
+
+    // Over LDAP, the admin writes pwdReset: TRUE with the new password; only TRUE or FALSE.
+    d.modify(
+        &a,
+        bob,
+        &[
+            Modification::Replace("userPassword".into(), vec!["admin-set-pw-1".into()]),
+            Modification::Replace("pwdReset".into(), vec!["TRUE".into()]),
+        ],
+    )
+    .unwrap();
+    assert!(d.must_change_password(bob));
+    assert!(matches!(
+        d.modify(
+            &a,
+            bob,
+            &[Modification::Replace("pwdReset".into(), vec!["yes".into()])]
+        ),
+        Err(DirError::AttributeError(_))
+    ));
+    // The admin may also clear it by hand.
+    d.modify(&a, bob, &[Modification::Delete("pwdReset".into(), vec![])])
+        .unwrap();
+    assert!(!d.must_change_password(bob));
+}
+
+#[test]
+fn must_change_after_reset_marks_every_password_someone_else_sets() {
+    let (_, d) = dir_with(|d| d.with_must_change_after_reset(true));
+    let a = admin();
+    let c = Client::default();
+    // Provisioning (an add with a password) and an LDAP modify by the admin both mark it.
+    d.add(&a, person("cy")).unwrap();
+    let cy = "uid=cy,ou=people,dc=x";
+    assert!(d.must_change_password(cy));
+    let p = d.bind(&c, cy, "cy-password").unwrap();
+    d.password_modify(&c, &p, None, Some("cy-password"), Some("cys-own-new-1"))
+        .unwrap();
+    assert!(!d.must_change_password(cy));
+    d.modify(
+        &a,
+        cy,
+        &[Modification::Replace(
+            "userPassword".into(),
+            vec!["admin-set-pw-2".into()],
+        )],
+    )
+    .unwrap();
+    assert!(d.must_change_password(cy));
+    // A plain reset (must_change false) marks it too while the switch is on.
+    d.modify(&a, cy, &[Modification::Delete("pwdReset".into(), vec![])])
+        .unwrap();
+    d.reset_password(&a, cy, Some("admin-set-pw-3"), false)
+        .unwrap();
+    assert!(d.must_change_password(cy));
+    // Other writes don't, and the admin is never held back.
+    d.modify(&a, cy, &[Modification::Delete("pwdReset".into(), vec![])])
+        .unwrap();
+    d.modify(
+        &a,
+        cy,
+        &[Modification::Replace("sn".into(), vec!["C".into()])],
+    )
+    .unwrap();
+    assert!(!d.must_change_password(cy));
+}

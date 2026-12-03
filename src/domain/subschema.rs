@@ -493,6 +493,12 @@ pub const ATTRIBUTE_TYPES: &[At] = &[
         TIME_MATCH,
     )),
     one(at(
+        "1.3.6.1.4.1.42.2.27.8.1.22",
+        "pwdReset",
+        BOOLEAN,
+        BOOL_MATCH,
+    )),
+    one(at(
         "2.25.203361157072571637504597907948600948491.1.1",
         "talaanLockedUntil",
         GENERALIZED_TIME,

@@ -175,6 +175,8 @@ pub struct Directory {
     password_policy: password::PasswordPolicy,
     /// Lockout and disable attributes are the configured admin's (see `with_admin_only_account_state`).
     admin_only_account_state: bool,
+    /// Every password someone else sets marks the account `pwdReset` (see `with_must_change_after_reset`).
+    must_change_after_reset: bool,
     acl: Acl,
     account_guard: FailureGuard,
     ip_guard: FailureGuard,
@@ -347,13 +349,40 @@ fn is_lockout(name: &str) -> bool {
     LOCKOUT.contains(&name.to_lowercase().as_str())
 }
 
+/// draft-behera's `pwdReset: TRUE`: the password was set by someone else, so the user must
+/// change it before anything else (see `with_must_change_after_reset`).
+const PWD_RESET: &str = "pwdReset";
+
+fn is_pwd_reset(name: &str) -> bool {
+    name.eq_ignore_ascii_case(PWD_RESET)
+}
+
+fn pwd_reset_set(e: &Entry) -> bool {
+    e.get(PWD_RESET)
+        .is_some_and(|vs| vs.iter().any(|v| v.eq_ignore_ascii_case("TRUE")))
+}
+
+/// `pwdReset` is a single Boolean (RFC 4517 TRUE or FALSE).
+fn check_pwd_reset(e: &Entry) -> Result<(), DirError> {
+    match e.get(PWD_RESET) {
+        Some([v]) if v.eq_ignore_ascii_case("TRUE") || v.eq_ignore_ascii_case("FALSE") => Ok(()),
+        Some(_) => Err(DirError::AttributeError(
+            "pwdReset takes one value, TRUE or FALSE".into(),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// `userPassword;x`, `talaanLockedUntil;x`, `modifiersName;x`: attribute options would slip past
 /// hashing, redaction and the rules above (they key on the bare name), so they're refused there.
 fn option_on_protected(name: &str) -> Option<DirError> {
     let (base, _) = name.split_once(';')?;
     let base = base.trim();
-    (base.eq_ignore_ascii_case("userPassword") || is_lockout(base) || is_operational(base))
-        .then(|| DirError::Unwilling(format!("attribute options aren't supported on {base}")))
+    (base.eq_ignore_ascii_case("userPassword")
+        || is_lockout(base)
+        || is_pwd_reset(base)
+        || is_operational(base))
+    .then(|| DirError::Unwilling(format!("attribute options aren't supported on {base}")))
 }
 
 /// Hash new `userPassword` values. Only the admin (imports, restores, SCIM provisioning) may
@@ -523,6 +552,7 @@ impl Directory {
             api_token: None,
             password_policy: password::PasswordPolicy::default(),
             admin_only_account_state: true,
+            must_change_after_reset: false,
             acl: Acl {
                 rules: Acl::defaults(),
             },
@@ -569,7 +599,42 @@ impl Directory {
 
     /// True when `who` may not touch lockout attribute `name` whatever the rules say.
     fn account_state_refused(&self, who: &Principal, name: &str) -> bool {
-        self.admin_only_account_state && is_lockout(name) && !matches!(who, Principal::Admin(_))
+        self.admin_only_account_state
+            && (is_lockout(name) || is_pwd_reset(name))
+            && !matches!(who, Principal::Admin(_))
+    }
+
+    /// Must change at next login, for every password someone other than the user sets (an
+    /// admin or manager reset, LDAP or SCIM provisioning): the entry gets `pwdReset: TRUE`.
+    /// Off by default (as up to 0.4.10); a single reset can still ask for it
+    /// ([`Directory::reset_password`], or `pwdReset: TRUE` written with the new `userPassword`).
+    /// While `pwdReset` is set, the user's bind succeeds but every other operation is refused
+    /// (`Unwilling`, LDAP 53) until they change their own password; the root DSE stays readable.
+    /// The user's own change clears it. `pwdReset` itself is account state: with
+    /// `with_admin_only_account_state`, only the admin writes it directly.
+    pub fn with_must_change_after_reset(mut self, on: bool) -> Self {
+        self.must_change_after_reset = on;
+        self
+    }
+
+    /// Whether `dn` must change their password before anything else (`pwdReset: TRUE`), so a
+    /// UI can go straight to the change form after login.
+    pub fn must_change_password(&self, dn: &str) -> bool {
+        dn::normalize(dn)
+            .ok()
+            .and_then(|d| self.store.get(&d).ok().flatten())
+            .is_some_and(|e| pwd_reset_set(&e))
+    }
+
+    /// Refuse anything but changing their own password to a user whose password was reset.
+    fn ensure_no_pending_change(&self, who: &Principal) -> Result<(), DirError> {
+        match who {
+            Principal::User(dn) if self.must_change_password(dn) => Err(DirError::Unwilling(
+                "change your password first: it was reset (e.g. `ldappasswd -A -S`, or the web UI)"
+                    .into(),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// The rules every new plain-text password must meet, on every path (Password Modify, LDAP
@@ -1398,6 +1463,7 @@ impl Directory {
     /// can't do; every request is still checked. Answers from the rules only, so it doesn't
     /// tell whether `target` exists.
     pub fn rights(&self, who: &Principal, target: &str) -> Result<Rights, DirError> {
+        self.ensure_no_pending_change(who)?;
         let norm = dn::normalize(target)?;
         let admin = matches!(who, Principal::Admin(_));
         let own = matches!(who, Principal::User(me) if *me == norm);
@@ -1454,6 +1520,7 @@ impl Directory {
     /// as of, and the newest, each with its time (for a time scrubber). Times are those of the
     /// first events at or after each position; 0 when the log is empty.
     pub fn timeline(&self, who: &Principal) -> Result<Timeline, DirError> {
+        self.ensure_no_pending_change(who)?;
         if *who == Principal::Anonymous && !self.acl.anonymous_may_read() {
             return Err(DirError::InsufficientAccess);
         }
@@ -1570,6 +1637,10 @@ impl Directory {
             std::time::Instant::now() + std::time::Duration::from_millis(lim.time_limit_ms)
         });
         let base_norm = dn::normalize(base)?;
+        // The root DSE stays readable (clients read it before anything else).
+        if !(base_norm.is_empty() && scope == Scope::Base) {
+            self.ensure_no_pending_change(who)?;
+        }
         let mut refs: Vec<String> = Vec::new();
         let mut referred: Vec<String> = Vec::new();
         if !manage_dsa_it && !base_norm.is_empty() {
@@ -1873,6 +1944,7 @@ impl Directory {
         attr: &str,
         value: &str,
     ) -> Result<bool, DirError> {
+        self.ensure_no_pending_change(who)?;
         if crate::domain::entry::is_secret(attr) {
             return Err(DirError::InsufficientAccess);
         }
@@ -1892,6 +1964,7 @@ impl Directory {
 
     /// Who changed an entry, when, and what it looked like after each change.
     pub fn history(&self, who: &Principal, target: &str) -> Result<Vec<DirectoryEvent>, DirError> {
+        self.ensure_no_pending_change(who)?;
         let norm = dn::normalize(target)?;
         let may = matches!(who, Principal::Admin(_))
             || (*who != Principal::Anonymous && who.dn() == norm)
@@ -1956,6 +2029,7 @@ impl Directory {
         after: u64,
         limit: usize,
     ) -> Result<Vec<DirectoryEvent>, DirError> {
+        self.ensure_no_pending_change(who)?;
         if !self.is_directory_manager(who) {
             return Err(DirError::InsufficientAccess);
         }
@@ -2037,6 +2111,7 @@ impl Directory {
     }
 
     pub fn add(&self, who: &Principal, entry: Entry) -> Result<DirectoryEvent, DirError> {
+        self.ensure_no_pending_change(who)?;
         if let Some(r) = self.forward_if_follower(who, || WriteOp::Add {
             entry: entry.clone(),
         })? {
@@ -2101,7 +2176,11 @@ impl Directory {
                     &own_names(&entry),
                 )?,
             );
+            if self.must_change_after_reset && entry.get(PWD_RESET).is_none() && who.dn() != norm {
+                entry.set(PWD_RESET, vec!["TRUE".into()]);
+            }
         }
+        check_pwd_reset(&entry)?;
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         if self.store.get(&norm)?.is_some() {
             return Err(DirError::AlreadyExists);
@@ -2127,6 +2206,7 @@ impl Directory {
         target: &str,
         mods: &[Modification],
     ) -> Result<DirectoryEvent, DirError> {
+        self.ensure_no_pending_change(who)?;
         if let Some(r) = self.forward_if_follower(who, || WriteOp::Modify {
             dn: target.to_string(),
             mods: mods.to_vec(),
@@ -2214,6 +2294,24 @@ impl Directory {
             };
             entry.apply(&m).map_err(DirError::AttributeError)?;
         }
+        // A new password: the user's own change clears pwdReset; one set by anyone else marks
+        // it when must_change_after_reset is on. Written explicitly in the same modify, it's kept.
+        let password_set = mods.iter().any(|m| {
+            matches!(m, Modification::Add(n, v) | Modification::Replace(n, v)
+                if n.eq_ignore_ascii_case("userPassword") && !v.is_empty())
+        });
+        let explicit = mods.iter().any(|m| is_pwd_reset(mod_attr(m)));
+        if password_set && !explicit {
+            if who.dn() == norm {
+                entry.set(PWD_RESET, vec![]);
+            } else if self.must_change_after_reset {
+                entry.set(PWD_RESET, vec!["TRUE".into()]);
+            }
+        }
+        // Checked when written, so an imported odd value never blocks unrelated changes.
+        if explicit {
+            check_pwd_reset(&entry)?;
+        }
         if !entry.has_value(&rattr, &rval) {
             return Err(DirError::Unwilling(
                 "cannot remove the RDN value; rename the entry instead".into(),
@@ -2290,6 +2388,7 @@ impl Directory {
 
     /// Delete a leaf entry, and remove references to it from groups (referential integrity).
     pub fn delete(&self, who: &Principal, target: &str) -> Result<Vec<DirectoryEvent>, DirError> {
+        self.ensure_no_pending_change(who)?;
         if let Some(r) = self.forward_if_follower(who, || WriteOp::Delete {
             dn: target.to_string(),
         })? {
@@ -2327,6 +2426,7 @@ impl Directory {
         delete_old_rdn: bool,
         new_superior: Option<&str>,
     ) -> Result<Vec<DirectoryEvent>, DirError> {
+        self.ensure_no_pending_change(who)?;
         if let Some(r) = self.forward_if_follower(who, || WriteOp::Rename {
             dn: target.to_string(),
             new_rdn: new_rdn.to_string(),
@@ -2485,6 +2585,14 @@ impl Directory {
         old: Option<&str>,
         new: Option<&str>,
     ) -> Result<Option<String>, DirError> {
+        // After a reset, changing your own password is the one thing you may do.
+        let own = match target {
+            None => true,
+            Some(t) => dn::normalize(&self.login_dn(t)).is_ok_and(|d| d == who.dn()),
+        };
+        if !own {
+            self.ensure_no_pending_change(who)?;
+        }
         if let Some(r) = self.forward_if_follower(who, || WriteOp::PasswordModify {
             client: *c,
             target: target.map(str::to_string),
@@ -2531,9 +2639,26 @@ impl Directory {
         if !self.allows(who, Right::Write, &norm, Some("userPassword")) {
             return Err(DirError::InsufficientAccess);
         }
+        let (pw, generated) = self.new_password_value(who, &norm, new)?;
+        self.modify(
+            &Principal::Admin(who.dn().to_string()),
+            &norm,
+            &[Modification::Replace("userPassword".into(), vec![pw])],
+        )?;
+        Ok(generated)
+    }
+
+    /// The stored value for a new password of `norm` set by `who` (generated when `new` is
+    /// `None`, then returned too), checked against the policy and hashed.
+    fn new_password_value(
+        &self,
+        who: &Principal,
+        norm: &str,
+        new: Option<&str>,
+    ) -> Result<(String, Option<String>), DirError> {
         let names = self
             .store
-            .get(&norm)?
+            .get(norm)?
             .map(|e| own_names(&e))
             .unwrap_or_default();
         let generated = match new {
@@ -2544,8 +2669,8 @@ impl Directory {
             .map(str::to_string)
             .or_else(|| generated.clone())
             .unwrap_or_default();
-        // The write below runs as the admin, which would keep a value that looks like a hash
-        // as is: only the admin may store a hash, so anyone else's new password is hashed here.
+        // The write runs as the admin, which would keep a value that looks like a hash as is:
+        // only the admin may store a hash, so anyone else's new password is hashed here.
         let pw = hash_passwords(
             vec![pw],
             matches!(who, Principal::Admin(_)),
@@ -2554,11 +2679,42 @@ impl Directory {
         )?
         .pop()
         .unwrap_or_default();
-        self.modify(
-            &Principal::Admin(who.dn().to_string()),
-            &norm,
-            &[Modification::Replace("userPassword".into(), vec![pw])],
-        )?;
+        Ok((pw, generated))
+    }
+
+    /// Set someone else's password (an admin or helpdesk reset), given or generated (returned
+    /// when generated), and with `must_change` mark the account so they must change it at their
+    /// next login (`pwdReset: TRUE`, in the same write). Needs the right to write `userPassword`
+    /// of `target`; the policy applies as on every path. Your own password goes through
+    /// [`Directory::password_modify`] with the current one.
+    pub fn reset_password(
+        &self,
+        who: &Principal,
+        target: &str,
+        new: Option<&str>,
+        must_change: bool,
+    ) -> Result<Option<String>, DirError> {
+        if *who == Principal::Anonymous {
+            return Err(DirError::InsufficientAccess);
+        }
+        self.ensure_no_pending_change(who)?;
+        let norm = dn::normalize(&self.login_dn(target))?;
+        if who.dn() == norm && !matches!(who, Principal::Admin(_)) {
+            return Err(DirError::Unwilling(
+                "to change your own password, give the current one (Password Modify)".into(),
+            ));
+        }
+        if !self.allows(who, Right::Write, &norm, Some("userPassword")) {
+            return Err(DirError::InsufficientAccess);
+        }
+        let (pw, generated) = self.new_password_value(who, &norm, new)?;
+        let mut mods = vec![Modification::Replace("userPassword".into(), vec![pw])];
+        if must_change {
+            mods.push(Modification::Replace(PWD_RESET.into(), vec!["TRUE".into()]));
+        }
+        // As the admin, like Password Modify: the rights were checked above; on a follower the
+        // modify is forwarded to the leader as one write.
+        self.modify(&Principal::Admin(who.dn().to_string()), &norm, &mods)?;
         Ok(generated)
     }
 }
