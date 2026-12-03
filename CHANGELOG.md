@@ -16,10 +16,13 @@ All notable changes to this project are documented here. The format follows
   held back. Apps that only check a bind (Gitea, Grafana, SSSD's login) still let the user in. A reset asks for it
   with `Directory::reset_password(who, target, new, must_change)` (a given or generated password, returned when
   generated, and `pwdReset: TRUE` in the same write), or over LDAP by writing `pwdReset: TRUE` with the new
-  `userPassword`: whoever may write `pwdReset` (only the admin with `with_admin_only_account_state`, the default).
-  `with_must_change_after_reset(true)` marks every password someone other than the user sets, LDAP and SCIM
-  provisioning included. `must_change_password(dn)` tells a UI to go straight to the change form, and
-  `must_change_enforced()` whether to offer the option. `pwdReset` takes TRUE or FALSE.
+  `userPassword`: whoever may write `pwdReset` (only the admin with `with_admin_only_account_state`, the default). A
+  reset through `reset_password` sets it for anyone allowed to reset that password, even with
+  `with_admin_only_account_state` on: it only adds a restriction to a password they may set anyway. Clearing it
+  stays with the user's own change or the admin. `with_must_change_after_reset(true)` marks every password someone
+  other than the user sets, LDAP and SCIM provisioning included. `must_change_password(dn)` tells a UI to go
+  straight to the change form, and `must_change_enforced()` whether to offer the option. `pwdReset` takes TRUE or
+  FALSE.
 
 ### Changed
 - **Source-breaking for code that builds or fully matches `WriteOp::PasswordModify`:** it gains `must_change`
