@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `Observer::login(protocol, result)`: every login with a password is counted once, whatever the path, so failed
+  logins over HTTP (the API, SCIM, the web UI, MCP, the API gateway's forward-auth) are visible, not only once an
+  account or address locks (found by Patrick). `protocol`: `ldap`, `http`, `password_change` (the current
+  password checked by a password change) or `http_token` (a wrong API token; failures only, since a good token comes
+  with every request); `result`: `success`, `invalid_credentials`, `locked`, `busy` or `error` (any other refusal,
+  such as a name with an empty password, not only a server fault). Anonymous binds aren't counted.
+- `Directory::bind_via(client, protocol, dn, password)`: a login that names its protocol. `bind()` is `bind_via`
+  with `ldap`, and HTTP Basic (`authenticate_http`) uses `http`.
+
 ## [0.4.8] - 2026-12-01
 
 ### Added
