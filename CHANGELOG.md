@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Password policy**: `Directory::with_password_policy(PasswordPolicy { min_length, max_length, require_classes,
+  forbid_uid })` (defaults 8, 1024, 0, false), read back with `password_policy()` for a form that shows its rules.
+  Every new plain-text password must meet it, on every path (Password Modify, LDAP add and modify, SCIM, the web
+  UI), the admin's resets and provisioning included; a refusal is `AttributeError("password policy: …")`, LDAP
+  constraintViolation (19), naming the rule, never the password. Lengths count characters, not bytes; passwords
+  aren't normalized. `require_classes` counts ASCII lowercase, uppercase, digits and everything else; `forbid_uid`
+  refuses a password containing the entry's uid, cn or mail local part (each of 3+ characters, any case). A password
+  the server generates meets it. A hash the admin imports is exempt.
+- **A stronger Argon2id cost**: `password::configure_argon2(Argon2Cost { m_kib, t, p })`, set once before the
+  first password is hashed. It can only be raised: below 19456 KiB / 2 iterations / 1 lane it's refused, and above
+  1 GiB / 10 / 16 too. Old hashes keep working; one made with a weaker cost is re-made at the user's next successful
+  login, through the normal write path and never failing the login (`Observer::password_upgrade(outcome)`). That
+  changes the stored password, so the user's other web sessions end once.
+
+### Security
+- A stored or imported `{ARGON2}` hash asking for more than 1 GiB, 10 iterations or 16 lanes is refused on import
+  and never verified (nothing is allocated for it), so one hostile or mistaken hash can't make every login to that
+  account allocate gigabytes (found by Patrick).
+
 ## [0.4.9] - 2026-12-03
 
 ### Added

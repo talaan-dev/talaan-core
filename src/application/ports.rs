@@ -103,6 +103,10 @@ pub trait Observer: Send + Sync {
     /// busy (the password-check gate was full) or error (anything else, including a refused
     /// request such as a name with an empty password, or a store error: not only server faults).
     fn login(&self, _protocol: &str, _result: &str) {}
+    /// A stored password hash re-made after a successful login (one from another directory, or
+    /// an Argon2id hash weaker than the configured cost). `outcome`: upgraded, busy (left for a
+    /// later login), changed_meanwhile or failed (e.g. a cluster follower). Never fails the login.
+    fn password_upgrade(&self, _outcome: &str) {}
 }
 
 /// An observer that records nothing, for builds without metrics.

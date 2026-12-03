@@ -2977,3 +2977,128 @@ fn every_login_is_counted_once_with_its_protocol_and_result() {
     );
     assert_eq!(take(), ["password_change invalid_credentials"]);
 }
+
+#[test]
+fn the_password_policy_applies_to_every_new_plain_text_password() {
+    let policy = talaan_core::PasswordPolicy {
+        min_length: 12,
+        max_length: 64,
+        require_classes: 3,
+        forbid_uid: true,
+    };
+    let (store, d) = dir_with(|d| d.with_password_policy(policy.clone()).unwrap());
+    let a = admin();
+    let c = Client::default();
+    assert_eq!(d.password_policy(), &policy);
+    fn refused<T: std::fmt::Debug>(r: Result<T, DirError>, what: &str) {
+        match r {
+            Err(DirError::AttributeError(m)) => assert!(m.contains(what), "{m}"),
+            other => panic!("expected the policy to refuse ({what}), got {other:?}"),
+        }
+    }
+    // LDAP add, the admin's plain text included.
+    refused(
+        d.add(&a, person("ann").with("userPassword", &["short"])),
+        "at least 12",
+    );
+    d.add(
+        &a,
+        person("ann")
+            .with("userPassword", &["Good-Passw0rd-x"])
+            .with("mail", &["annie@x.org"]),
+    )
+    .unwrap();
+    let ann = "uid=ann,ou=people,dc=x";
+    // LDAP modify (as the admin): every rule.
+    let set = |pw: &str| {
+        d.modify(
+            &a,
+            ann,
+            &[Modification::Replace(
+                "userPassword".into(),
+                vec![pw.into()],
+            )],
+        )
+    };
+    refused(set("alllowercaseletters"), "at least 3 of");
+    refused(set("Xann-and-more-123"), "may not contain");
+    refused(set("Xannie-and-more-123"), "may not contain");
+    refused(set(&format!("Aa1-{}", "x".repeat(70))), "at most 64");
+    set("Good-Passw0rd-y").unwrap();
+    // Password Modify: a reset and your own change.
+    refused(
+        d.password_modify(&c, &a, Some(ann), None, Some("Short1!")),
+        "at least 12",
+    );
+    let ann_p = d.bind(&c, ann, "Good-Passw0rd-y").unwrap();
+    refused(
+        d.password_modify(
+            &c,
+            &ann_p,
+            Some(ann),
+            Some("Good-Passw0rd-y"),
+            Some("nouppernodigits"),
+        ),
+        "at least 3 of",
+    );
+    // A generated password meets the policy.
+    let generated = d
+        .password_modify(&c, &a, Some(ann), None, None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        policy
+            .check(&generated, &["ann".into(), "annie".into()])
+            .is_ok(),
+        "{generated}"
+    );
+    d.bind(&c, ann, &generated).unwrap();
+    // The admin's import of a hash is exempt from the policy; one over the Argon2 ceiling isn't accepted.
+    let weak = "{ARGON2}$argon2id$v=19$m=8192,t=1,p=1$3hogh3BZ2FoZMf1w+elD5g$ih8irZakuefNLoBSgh9ySblX/9yDmpmGIKZB4fRe2+I";
+    d.add(&a, person("bob").with("userPassword", &[weak]))
+        .unwrap();
+    let over = "{ARGON2}$argon2id$v=19$m=4194304,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
+    refused(
+        d.add(&a, person("eve").with("userPassword", &[over])),
+        "above the cost limits",
+    );
+    let _ = store;
+}
+
+/// Records `Observer::password_upgrade` outcomes.
+#[derive(Default)]
+struct Upgrades(Mutex<Vec<String>>);
+impl talaan_core::Observer for Upgrades {
+    fn password_upgrade(&self, outcome: &str) {
+        self.0.lock().unwrap().push(outcome.into());
+    }
+}
+
+#[test]
+fn a_weaker_argon2_hash_is_remade_at_the_next_login() {
+    let seen = Arc::new(Upgrades::default());
+    let obs: Arc<dyn talaan_core::Observer> = seen.clone();
+    let (store, d) = dir_with(|d| d.with_observer(obs));
+    let a = admin();
+    // An imported hash made with m=8192, t=1 (weaker than the minimum the server hashes with).
+    let weak = "{ARGON2}$argon2id$v=19$m=8192,t=1,p=1$3hogh3BZ2FoZMf1w+elD5g$ih8irZakuefNLoBSgh9ySblX/9yDmpmGIKZB4fRe2+I";
+    d.add(&a, person("bob").with("userPassword", &[weak]))
+        .unwrap();
+    let bob = "uid=bob,ou=people,dc=x";
+    // A wrong password changes nothing; the right one logs in and re-makes the hash.
+    assert!(d.bind(&Client::default(), bob, "wrong-password-x").is_err());
+    assert!(seen.0.lock().unwrap().is_empty());
+    d.bind(&Client::default(), bob, "ann-weak-pass-1").unwrap();
+    assert_eq!(*seen.0.lock().unwrap(), ["upgraded"]);
+    let now = store
+        .get(bob)
+        .unwrap()
+        .unwrap()
+        .get("userPassword")
+        .unwrap()[0]
+        .clone();
+    assert!(now.contains("m=19456,t=2,p=1"), "{now}");
+    // It still logs in, and nothing is re-made again.
+    d.bind(&Client::default(), bob, "ann-weak-pass-1").unwrap();
+    assert_eq!(seen.0.lock().unwrap().len(), 1);
+}
