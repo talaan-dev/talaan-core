@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.15] - 2026-12-04
+
 ### Security
 - **A replica or a restore no longer brings back values under a protected OID** (security review N1, LOW):
   `Directory::replicate` drops values stored under the numeric OIDs of `userPassword`, `pwdReset`,

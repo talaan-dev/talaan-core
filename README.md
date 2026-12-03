@@ -9,6 +9,8 @@ In 0.4: the `cn=Subschema` entry, computed operational attributes, optional nest
 
 Since 0.4.3: write forwarding in a cluster (additive; Talaan 0.5 uses it). With `Directory::with_forwarder`, a follower sends a write (`WriteOp`) to the leader through a `Forwarder` (talaan-raft provides one), the leader runs it with `apply_forwarded`, and the follower waits until it has applied the result, so a client sees its own write on any member.
 
+Since 0.4.15: `drop_protected_oids` (used by `Directory::replicate`, and by a restore) drops values stored under a protected attribute's numeric OID from replayed events.
+
 Since 0.4.14: a login whose stored hash is too costly to check is counted (`Observer::password_check_skipped`) and, with `Directory::with_warnings`, reported with the account and the fix.
 
 Since 0.4.13: password checks stay within the configured memory budget (a hash needing more is refused on import and never checked), a reset's change must be a real one, and the protected attributes can't be written by OID (security fixes).
