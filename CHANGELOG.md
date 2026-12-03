@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.12] - 2026-12-04
+
 ### Added
 - **Logins counted by transport**: `Directory::bind_via_transport(c, protocol, transport, dn, pw)` with `Transport`
   (`Plain`, `StartTls`, `Ldaps`, `Tls`), for a caller that knows more than `Client::tls` (the LDAP listener);
