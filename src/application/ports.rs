@@ -103,6 +103,12 @@ pub trait Observer: Send + Sync {
     /// busy (the password-check gate was full) or error (anything else, including a refused
     /// request such as a name with an empty password, or a store error: not only server faults).
     fn login(&self, _protocol: &str, _result: &str) {}
+    /// [`Observer::login`] with how it arrived: `transport` is plain, starttls, ldaps or tls
+    /// (`Transport`). Core calls this one; the default passes it on to `login`, so an observer
+    /// written for 0.4.11 still counts every login.
+    fn login_via(&self, protocol: &str, _transport: &str, result: &str) {
+        self.login(protocol, result)
+    }
     /// A stored password hash re-made after a successful login (one from another directory, or
     /// an Argon2id hash weaker than the configured cost). `outcome`: upgraded, busy (left for a
     /// later login), changed_meanwhile or failed (e.g. a cluster follower). Never fails the login.

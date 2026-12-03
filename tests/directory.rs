@@ -3345,6 +3345,50 @@ fn without_enforcement_pwd_reset_is_an_ordinary_attribute() {
     );
 }
 
+/// Records `Observer::login_via` calls as "protocol transport result".
+#[derive(Default)]
+struct LoginsVia(Mutex<Vec<String>>);
+impl talaan_core::Observer for LoginsVia {
+    fn login_via(&self, protocol: &str, transport: &str, result: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("{protocol} {transport} {result}"));
+    }
+}
+
+#[test]
+fn logins_are_counted_with_their_transport() {
+    let seen = Arc::new(LoginsVia::default());
+    let (_, d) = dir_with(|d| d.with_observer(seen.clone()));
+    d.add(&admin(), person("tia")).unwrap();
+    let tia = "uid=tia,ou=people,dc=x";
+    let plain = Client::default();
+    let tls = Client {
+        tls: true,
+        ..Client::default()
+    };
+    // The LDAP listener names the transport; bind_via derives plain or tls from the client.
+    d.bind_via_transport(&plain, "ldap", Transport::Plain, tia, "tia-password")
+        .unwrap();
+    d.bind_via_transport(&tls, "ldap", Transport::StartTls, tia, "tia-password")
+        .unwrap();
+    d.bind_via_transport(&tls, "ldap", Transport::Ldaps, tia, "wrong")
+        .unwrap_err();
+    d.bind_via(&tls, "http", tia, "tia-password").unwrap();
+    d.bind_via(&plain, "http", tia, "tia-password").unwrap();
+    assert_eq!(
+        *seen.0.lock().unwrap(),
+        [
+            "ldap plain success",
+            "ldap starttls success",
+            "ldap ldaps invalid_credentials",
+            "http tls success",
+            "http plain success",
+        ]
+    );
+}
+
 #[test]
 fn imported_hashes_are_not_resets_even_with_must_change_after_reset() {
     let (_, d) = dir_with(|d| {

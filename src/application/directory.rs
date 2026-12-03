@@ -65,6 +65,40 @@ pub struct Client {
     pub tls: bool,
 }
 
+/// How a login arrived, for counting (a fixed set, so metric labels stay bounded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Transport {
+    /// Unencrypted (plain LDAP, or HTTP).
+    Plain,
+    /// LDAP after StartTLS.
+    StartTls,
+    /// LDAPS.
+    Ldaps,
+    /// Encrypted, otherwise (HTTPS).
+    Tls,
+}
+
+impl Transport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Transport::Plain => "plain",
+            Transport::StartTls => "starttls",
+            Transport::Ldaps => "ldaps",
+            Transport::Tls => "tls",
+        }
+    }
+
+    /// From what a `Client` knows: encrypted or not.
+    pub fn of(c: &Client) -> Self {
+        if c.tls {
+            Transport::Tls
+        } else {
+            Transport::Plain
+        }
+    }
+}
+
 /// Which point in history a read sees.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AsOf {
@@ -999,12 +1033,26 @@ impl Directory {
         bind_dn: &str,
         pw: &str,
     ) -> Result<Principal, DirError> {
+        self.bind_via_transport(c, protocol, Transport::of(c), bind_dn, pw)
+    }
+
+    /// [`Directory::bind_via`] naming the transport, where the caller knows more than
+    /// `Client::tls` says (the LDAP listener: plain, StartTLS or LDAPS).
+    pub fn bind_via_transport(
+        &self,
+        c: &Client,
+        protocol: &str,
+        transport: Transport,
+        bind_dn: &str,
+        pw: &str,
+    ) -> Result<Principal, DirError> {
         let kind = std::cell::Cell::new("error");
         let r = self.check_login(c, bind_dn, pw, &kind);
+        let t = transport.as_str();
         match &r {
             Ok(Principal::Anonymous) => {}
-            Ok(_) => self.observer.login(protocol, "success"),
-            Err(_) => self.observer.login(protocol, kind.get()),
+            Ok(_) => self.observer.login_via(protocol, t, "success"),
+            Err(_) => self.observer.login_via(protocol, t, kind.get()),
         }
         r
     }
@@ -1317,7 +1365,11 @@ impl Directory {
                 _ => {
                     // Only failures: a good token comes with every API request, so counting
                     // successes would only mirror the request rate.
-                    self.observer.login("http_token", "invalid_credentials");
+                    self.observer.login_via(
+                        "http_token",
+                        Transport::of(c).as_str(),
+                        "invalid_credentials",
+                    );
                     Err(DirError::InvalidCredentials)
                 }
             };
