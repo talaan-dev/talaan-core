@@ -9,6 +9,8 @@ In 0.4: the `cn=Subschema` entry, computed operational attributes, optional nest
 
 Since 0.4.3: write forwarding in a cluster (additive; Talaan 0.5 uses it). With `Directory::with_forwarder`, a follower sends a write (`WriteOp`) to the leader through a `Forwarder` (talaan-raft provides one), the leader runs it with `apply_forwarded`, and the follower waits until it has applied the result, so a client sees its own write on any member.
 
+Since 0.4.11: must change at next login (`Directory::with_enforce_must_change`, off by default; `reset_password(.., must_change)` marks the account `pwdReset: TRUE`, and the user may then only change their own password).
+
 Since 0.4.10: password rules for every new plain-text password (`Directory::with_password_policy`, read back with `password_policy()`) and a stronger-only Argon2id cost (`password::configure_argon2`), with weaker hashes re-made at the next login. Since 0.4.8: `with_admin_only_account_state` (only the admin locks, unlocks or disables accounts).
 
 Docs: https://talaan-dev.github.io/docs/
