@@ -3444,3 +3444,171 @@ fn imported_hashes_are_not_resets_even_with_must_change_after_reset() {
         .unwrap();
     assert!(!d.must_change_password(mig));
 }
+
+#[test]
+fn after_a_reset_the_change_must_be_a_real_one() {
+    // Security review MEDIUM-2: a must-change user can't "change" to the password they were given.
+    let (_, d) = dir_with(|d| d.with_enforce_must_change(true));
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("gil")).unwrap();
+    let gil = "uid=gil,ou=people,dc=x";
+    d.reset_password(&a, gil, Some("given-pw-123"), true)
+        .unwrap();
+    let p = d.bind(&c, gil, "given-pw-123").unwrap();
+    let same = d.password_modify(&c, &p, None, Some("given-pw-123"), Some("given-pw-123"));
+    assert!(
+        matches!(&same, Err(DirError::AttributeError(m)) if m.starts_with("password policy:")),
+        "{same:?}"
+    );
+    assert!(d.must_change_password(gil), "still marked");
+    // A real change clears it.
+    d.password_modify(&c, &p, None, Some("given-pw-123"), Some("gils-own-pw-9"))
+        .unwrap();
+    assert!(!d.must_change_password(gil));
+    // Without a pending change, setting the same password again is allowed (as before).
+    let p = d.bind(&c, gil, "gils-own-pw-9").unwrap();
+    d.password_modify(&c, &p, None, Some("gils-own-pw-9"), Some("gils-own-pw-9"))
+        .unwrap();
+}
+
+#[test]
+fn a_forwarded_reset_by_a_must_change_user_is_refused_on_the_leader() {
+    // Security review LOW-1: the leader re-checks, not only the follower that forwarded it.
+    let (_, d) = dir_with(|d| d.with_enforce_must_change(true));
+    let a = admin();
+    d.add(&a, person("hal")).unwrap();
+    d.add(&a, person("ivy")).unwrap();
+    d.reset_password(&a, "uid=hal,ou=people,dc=x", Some("hal-given-1"), true)
+        .unwrap();
+    let hal = Principal::User("uid=hal,ou=people,dc=x".into());
+    let r = d.apply_forwarded(
+        &hal,
+        WriteOp::PasswordModify {
+            client: Client::default(),
+            target: Some("uid=ivy,ou=people,dc=x".into()),
+            old: None,
+            new: Some("ivy-new-pw-1".into()),
+            must_change: false,
+        },
+    );
+    assert!(
+        matches!(&r, Err(e) if e.is_password_change_required()),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn forbid_uid_sees_a_uid_changed_in_the_same_modify() {
+    // Security review LOW-4: the names come from the entry as the whole modify leaves it.
+    let (_, d) = dir_with(|d| {
+        d.with_password_policy(talaan_core::PasswordPolicy {
+            min_length: 8,
+            max_length: 64,
+            require_classes: 0,
+            forbid_uid: true,
+        })
+        .unwrap()
+    });
+    let a = admin();
+    d.add(&a, person("jo").with("userPassword", &["jo-start-pw-1"]))
+        .unwrap();
+    let r = d.modify(
+        &a,
+        "uid=jo,ou=people,dc=x",
+        &[
+            Modification::Add("uid".into(), vec!["josephine".into()]),
+            Modification::Replace("userPassword".into(), vec!["josephine-2024".into()]),
+        ],
+    );
+    assert!(
+        matches!(&r, Err(DirError::AttributeError(m)) if m.contains("may not contain")),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn protected_attributes_by_oid_are_refused_and_old_values_stay_hidden() {
+    // Security review LOW-5 (rated MEDIUM): by number, userPassword was stored in clear text and
+    // readable, and the lock and pwdReset attributes slipped past their rules.
+    let (store, d) = dir_with(|d| d);
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("ora")).unwrap();
+    d.add(&a, person("pat")).unwrap();
+    let ora = "uid=ora,ou=people,dc=x";
+    let refused = |r: Result<DirectoryEvent, DirError>, what: &str| match r {
+        Err(DirError::Unwilling(m)) => assert!(m.contains("use the attribute name"), "{what}: {m}"),
+        other => panic!("{what}: expected a refusal, got {other:?}"),
+    };
+    for name in [
+        "2.5.4.35",
+        "OID.2.5.4.35",
+        "2.5.4.35;x-tag",
+        "1.3.6.1.4.1.42.2.27.8.1.22",
+        "1.3.6.1.4.1.42.2.27.8.1.17",
+        "2.25.203361157072571637504597907948600948491.1.1",
+    ] {
+        // Modify (the admin's too), and add.
+        refused(
+            d.modify(
+                &a,
+                ora,
+                &[Modification::Replace(name.into(), vec!["x".into()])],
+            ),
+            name,
+        );
+        refused(
+            d.add(&a, person(&format!("n{}", name.len())).with(name, &["x"])),
+            name,
+        );
+    }
+    // A rename to an RDN by number.
+    let r = d.rename(&a, ora, "2.5.4.35=x", false, None);
+    assert!(
+        matches!(&r, Err(DirError::Unwilling(m)) if m.contains("use the attribute name")),
+        "{r:?}"
+    );
+
+    // A value stored that way before 0.4.13 (imported straight into the log): hidden from
+    // readers, from history, and from filters and compare.
+    let mut e = store.get(ora).unwrap().unwrap();
+    e.set("2.5.4.35", vec!["old-clear-text".into()]);
+    store
+        .import(&DirectoryEvent {
+            seq: store.head().unwrap() + 1,
+            at_ms: 1,
+            actor: "cn=admin,dc=x".into(),
+            dn: ora.into(),
+            kind: EventKind::Modified,
+            entry: Some(e),
+            from: None,
+        })
+        .unwrap();
+    let pat = d
+        .bind(&c, "uid=pat,ou=people,dc=x", "pat-password")
+        .unwrap();
+    for who in [&pat, &a] {
+        let got = d.search(who, ora, Scope::Base, &all(), &[], None).unwrap();
+        assert!(got[0].get("2.5.4.35").is_none(), "read by {who:?}");
+        let hist = d.history(who, ora).unwrap();
+        assert!(
+            hist.iter().all(|ev| ev
+                .entry
+                .as_ref()
+                .is_none_or(|e| e.get("2.5.4.35").is_none())),
+            "history for {who:?}"
+        );
+    }
+    let probe = Filter::Equal("2.5.4.35".into(), "old-clear-text".into());
+    assert!(
+        d.search(&pat, "dc=x", Scope::Sub, &probe, &[], None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(d.compare(&pat, ora, "2.5.4.35", "old-clear-text").is_err());
+    // The admin can still delete it (the cleanup the upgrade notes give).
+    d.modify(&a, ora, &[Modification::Delete("2.5.4.35".into(), vec![])])
+        .unwrap();
+    assert!(store.get(ora).unwrap().unwrap().get("2.5.4.35").is_none());
+}

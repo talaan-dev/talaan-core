@@ -421,9 +421,27 @@ fn check_pwd_reset(e: &Entry) -> Result<(), DirError> {
     }
 }
 
+/// The protected attributes' numeric OIDs, refused as attribute names (security review LOW-5).
+const PROTECTED_OIDS: &[(&str, &str)] = &[
+    ("2.5.4.35", "userPassword"),
+    ("1.3.6.1.4.1.42.2.27.8.1.22", "pwdReset"),
+    ("1.3.6.1.4.1.42.2.27.8.1.17", "pwdAccountLockedTime"),
+    (
+        "2.25.203361157072571637504597907948600948491.1.1",
+        "talaanLockedUntil",
+    ),
+];
+
 /// `userPassword;x`, `talaanLockedUntil;x`, `modifiersName;x`: attribute options would slip past
 /// hashing, redaction and the rules above (they key on the bare name), so they're refused there.
 fn option_on_protected(name: &str) -> Option<DirError> {
+    // By number, the protected attributes would slip past the same checks (they key on names).
+    let oid = crate::domain::entry::base_name(name);
+    if let Some((_, n)) = PROTECTED_OIDS.iter().find(|(o, _)| oid == *o) {
+        return Some(DirError::Unwilling(format!(
+            "{oid} is {n}: use the attribute name {n}"
+        )));
+    }
     let (base, _) = name.split_once(';')?;
     let base = base.trim();
     (base.eq_ignore_ascii_case("userPassword")
@@ -1232,15 +1250,32 @@ impl Directory {
         }
     }
 
-    /// A login that matched a hash migrated from another directory replaces it with Argon2id
-    /// (recorded in history as `cn=talaan`). Best effort: a replica or follower cannot write and
-    /// leaves it for a login on the writer.
-    /// After a successful login, replace a hash from another directory (legacy scheme) or an
-    /// Argon2id hash weaker than the configured cost with a new one. Through the normal write
-    /// path (replicated; on a cluster follower it isn't applied, and a later login on the leader
-    /// does it), only if the value is unchanged meanwhile, and never failing the login: the
-    /// outcome goes to `Observer::password_upgrade`.
+    /// Whether `pw` verifies against one of `dn`'s stored passwords (busy when the gate is full).
+    fn matches_stored(&self, dn: &str, pw: &str) -> Result<bool, DirError> {
+        let Some(e) = self.store.get(dn)? else {
+            return Ok(false);
+        };
+        for h in e.get("userPassword").unwrap_or(&[]) {
+            if password::try_verify(pw, h).map_err(|_| DirError::Throttled {
+                reason: "too many password checks at once; try again".into(),
+                retry_ms: 1000,
+            })? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// After a successful login, replace a hash from another directory (legacy scheme) or one
+    /// `password::needs_rehash` flags (an Argon2id cost other than the configured one) with a new
+    /// hash, recorded in history as `cn=talaan`. Only on the member that writes (a replica or
+    /// follower leaves it for a login there), only if the value is unchanged meanwhile, and never
+    /// failing the login: the outcome goes to `Observer::password_upgrade`.
     fn upgrade_legacy_hash(&self, dn: &str, pw: &str) {
+        // Only where writes are made: a follower's write would be forwarded on every login.
+        if self.ensure_writable().is_err() {
+            return;
+        }
         let legacy =
             |h: &String| password::scheme(h).is_some_and(|s| s.legacy) || password::needs_rehash(h);
         let Ok(Some(e)) = self.store.get(dn) else {
@@ -2358,6 +2393,15 @@ impl Directory {
         let mut entry = self.store.get(&norm)?.ok_or(DirError::NoSuchObject)?;
         let before = entry.clone();
         let (rattr, rval) = dn::rdn(&entry.dn).ok_or(DirError::InvalidDn)?;
+        // The names a new password may not contain, as this modify leaves the entry (a new uid
+        // in the same modify counts).
+        let names = {
+            let mut after = entry.clone();
+            for m in mods {
+                let _ = after.apply(m);
+            }
+            own_names(&after)
+        };
         for m in mods {
             let m = match m {
                 Modification::Add(n, v) if n.eq_ignore_ascii_case("userpassword") => {
@@ -2367,7 +2411,7 @@ impl Directory {
                             v.clone(),
                             matches!(who, Principal::Admin(_)),
                             &self.password_policy,
-                            &own_names(&entry),
+                            &names,
                         )?,
                     )
                 }
@@ -2378,7 +2422,7 @@ impl Directory {
                             v.clone(),
                             matches!(who, Principal::Admin(_)),
                             &self.password_policy,
-                            &own_names(&entry),
+                            &names,
                         )?,
                     )
                 }
@@ -2746,6 +2790,19 @@ impl Directory {
                 ));
             };
             self.bind_via(c, "password_change", &norm, o)?;
+            // After a reset, the change must be a real one: not the password they were given.
+            if let Some(n) = new
+                && self.must_change_password(&norm)
+                && (n == o || self.matches_stored(&norm, n)?)
+            {
+                return Err(DirError::AttributeError(
+                    "password policy: choose a new password, not the one you were given".into(),
+                ));
+            }
+        } else {
+            // On the leader too (a forwarded reset): someone who must change their own password
+            // first can't set anyone else's.
+            self.ensure_no_pending_change(who)?;
         }
         if !self.allows(who, Right::Write, &norm, Some("userPassword")) {
             return Err(DirError::InsufficientAccess);
