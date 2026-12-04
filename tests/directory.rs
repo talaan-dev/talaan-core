@@ -2572,6 +2572,110 @@ fn your_own_history_hides_what_the_rules_hide() {
 }
 
 #[test]
+fn your_own_history_leaves_out_changes_you_cannot_see() {
+    // Users read cn and sn of people, plus who changed them and when (as sync tools need),
+    // which every write stamps; no built-in rules.
+    let attrs = ["cn", "sn", "modifyTimestamp", "modifiersName"];
+    let rules = vec![AclRule::new("ou=people,dc=x", "users", &["read"], Some(&attrs)).unwrap()];
+    // A second passes between writes, so each one stamps a new modifyTimestamp.
+    fn ticking() -> u64 {
+        static NOW: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1_700_000_000_000);
+        NOW.fetch_add(1000, std::sync::atomic::Ordering::Relaxed)
+    }
+    let (_, d) = dir_with(|d| d.with_acl(rules, false).with_clock(ticking));
+    let a = admin();
+    let set = |dn: &str, attr: &str, v: &str| {
+        d.modify(
+            &a,
+            dn,
+            &[Modification::Replace(attr.into(), vec![v.into()])],
+        )
+        .unwrap();
+    };
+    let kinds = |who, dn| {
+        d.history(who, dn)
+            .unwrap()
+            .iter()
+            .map(|ev| ev.kind)
+            .collect::<Vec<_>>()
+    };
+    use talaan_core::domain::event::EventKind::*;
+
+    let me_dn = "uid=hh,ou=people,dc=x";
+    d.add(&a, person("hh").with("employeeNumber", &["1"]))
+        .unwrap();
+    set(me_dn, "employeeNumber", "2"); // hidden from hh
+    set(me_dn, "sn", "Changed"); // visible to hh
+    set(me_dn, "employeeNumber", "3"); // hidden from hh
+    let me = d.bind(&Client::default(), me_dn, "hh-password").unwrap();
+    let evs = d.history(&me, me_dn).unwrap();
+    assert_eq!(
+        evs.iter().map(|ev| ev.kind).collect::<Vec<_>>(),
+        [Added, Modified],
+        "only the sn change"
+    );
+    // The premise: the reader's projection carries modifyTimestamp, which every write changes,
+    // so only leaving operational attributes out of the comparison hides the hidden-only changes.
+    assert!(
+        evs[0]
+            .entry
+            .as_ref()
+            .unwrap()
+            .get("modifyTimestamp")
+            .is_some()
+    );
+    // The kept change shows the visible attribute's new value, and not the hidden one.
+    let changed = evs[1].entry.as_ref().unwrap();
+    assert!(changed.has_value("sn", "Changed"));
+    assert!(changed.get("employeeNumber").is_none());
+    // The admin sees every event.
+    assert_eq!(kinds(&a, me_dn), [Added, Modified, Modified, Modified]);
+
+    // A rename followed by a hidden-only change: the rename shows, the change doesn't.
+    d.rename(&a, me_dn, "uid=hh2", true, None).unwrap();
+    let hh2 = "uid=hh2,ou=people,dc=x";
+    set(hh2, "employeeNumber", "4"); // hidden
+    let me = d.bind(&Client::default(), hh2, "hh-password").unwrap();
+    assert_eq!(
+        kinds(&me, hh2),
+        [Renamed],
+        "rename shown, hidden change not"
+    );
+    // Delete is always shown; then the DN is recreated, and its Added is shown too.
+    d.delete(&a, hh2).unwrap();
+    d.add(&a, person("hh2").with("employeeNumber", &["5"]))
+        .unwrap();
+    set(hh2, "employeeNumber", "6"); // hidden
+    assert_eq!(kinds(&me, hh2), [Renamed, Deleted, Added]);
+
+    // An entry the reader can't see at all (outside the rules, but its own, so it may read the
+    // history): only its Added and Deleted are shown; hidden-only changes are not.
+    d.add(
+        &a,
+        Entry::new("ou=staff,dc=x")
+            .with("objectClass", &["organizationalUnit"])
+            .with("ou", &["staff"]),
+    )
+    .unwrap();
+    let st_dn = "uid=st,ou=staff,dc=x";
+    d.add(
+        &a,
+        Entry::new(st_dn)
+            .with("objectClass", &["inetOrgPerson"])
+            .with("cn", &["st"])
+            .with("sn", &["st"])
+            .with("userPassword", &["st-password"]),
+    )
+    .unwrap();
+    let st = d.bind(&Client::default(), st_dn, "st-password").unwrap();
+    set(st_dn, "employeeNumber", "1"); // hidden
+    set(st_dn, "employeeNumber", "2"); // hidden
+    d.delete(&a, st_dn).unwrap();
+    assert_eq!(kinds(&st, st_dn), [Added, Deleted]);
+}
+
+#[test]
 fn the_timeline_spans_the_log() {
     let (_, d) = dir_with(|d| d);
     let a = admin();

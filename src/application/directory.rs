@@ -395,6 +395,13 @@ fn is_operational(name: &str) -> bool {
     OPERATIONAL.contains(&name.to_lowercase().as_str())
 }
 
+/// The entry without its operational attributes: what a reader's history compares.
+fn without_operational(e: &Entry) -> Entry {
+    let mut e = e.clone();
+    e.attrs.retain(|k, _| !is_operational(k));
+    e
+}
+
 /// Lockout state: set by the server (failed logins) or by the configured admin, and cleared only
 /// by them. Access rules never grant it, so a write-everything rule can't unlock an account.
 const LOCKOUT: &[&str] = &["talaanlockeduntil", "pwdaccountlockedtime"];
@@ -2203,7 +2210,8 @@ impl Directory {
         Ok(e.has_value(attr, value))
     }
 
-    /// Who changed an entry, when, and what it looked like after each change.
+    /// Who changed an entry, when, and what it looked like after each change. Anyone but the
+    /// admin sees only the attributes the rules let them read, and not the changes to the others.
     pub fn history(&self, who: &Principal, target: &str) -> Result<Vec<DirectoryEvent>, DirError> {
         self.ensure_no_pending_change(who)?;
         let norm = dn::normalize(target)?;
@@ -2215,22 +2223,28 @@ impl Directory {
         }
         // Attributes the rules hide stay hidden in the past too, on your own entry as well.
         let admin = matches!(who, Principal::Admin(_));
-        Ok(self
-            .store
-            .history(&norm)?
-            .into_iter()
-            .map(|mut ev| {
-                if !admin {
-                    ev.entry = ev.entry.map(|e| {
-                        let dn = e.dn.clone();
-                        self.readable(who, &norm, e)
-                            .unwrap_or_else(|| Entry::new(dn))
-                    });
+        let mut seen: Option<Entry> = None;
+        let mut out = Vec::new();
+        for mut ev in self.store.history(&norm)? {
+            if !admin {
+                ev.entry = ev.entry.map(|e| {
+                    let dn = e.dn.clone();
+                    self.readable(who, &norm, e)
+                        .unwrap_or_else(|| Entry::new(dn))
+                });
+                // A change only to what this reader can't see isn't shown, or its time and
+                // actor would leak that a hidden attribute changed. Every write stamps
+                // modifyTimestamp and modifiersName, so those don't count as a change.
+                let now = ev.entry.as_ref().map(without_operational);
+                let unseen = ev.kind == EventKind::Modified && seen.is_some() && now == seen;
+                seen = now;
+                if unseen {
+                    continue;
                 }
-                ev
-            })
-            .map(redact_event)
-            .collect())
+            }
+            out.push(redact_event(ev));
+        }
+        Ok(out)
     }
 
     /// A directory manager: the configured admin, or a user the rules let read and write every
