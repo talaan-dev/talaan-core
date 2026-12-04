@@ -37,6 +37,15 @@ pub trait EntryStore: Send + Sync {
     /// Append an event made elsewhere (a backup, a primary), keeping its sequence number.
     /// The sequence must continue the log without gaps.
     fn import(&self, ev: &DirectoryEvent) -> Result<(), StoreError>;
+    /// Append several events made elsewhere, all or nothing: after an error none of them is in
+    /// the store. A store that can should override this with one transaction. The default
+    /// imports them one by one and is **not** atomic: an error can leave the first ones in.
+    fn import_batch(&self, evs: &[DirectoryEvent]) -> Result<(), StoreError> {
+        for ev in evs {
+            self.import(ev)?;
+        }
+        Ok(())
+    }
     /// Sequence number of the last event, 0 when empty.
     fn head(&self) -> Result<u64, StoreError>;
     /// Events with `seq > after`, oldest first, at most `limit`.
