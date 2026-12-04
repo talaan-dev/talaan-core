@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.21] - 2026-12-05
+
+This release also reaches Talaan 0.6.x installs built without its Cargo.lock (`cargo install talaan` without `--locked`), which take the newest talaan-core 0.4.x: the fail-closed check below applies there too.
+
 ### Added
 - `Directory::try_must_change_password`: like `must_change_password`, but a DN that doesn't parse or a failed
   store read is an error rather than `false`.
