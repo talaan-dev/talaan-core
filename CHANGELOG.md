@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `EntryStore::compacted_before()`: where compaction cut a store's history (0, the default, when never compacted),
+  so a primary can tell its replicas, which must not answer time travel below it either.
+
 ## [0.4.17] - 2026-12-04
 
 ### Added

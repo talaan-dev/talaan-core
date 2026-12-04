@@ -46,6 +46,12 @@ pub trait EntryStore: Send + Sync {
     fn first_seq(&self) -> Result<u64, StoreError> {
         Ok(self.events_after(0, 1)?.first().map_or(0, |e| e.seq))
     }
+    /// Where compaction cut this store's history: positions below it are refused for time
+    /// travel. 0 (the default) when it was never compacted. A primary reports it to replicas,
+    /// which must not answer below their primary's boundary either.
+    fn compacted_before(&self) -> Result<u64, StoreError> {
+        Ok(0)
+    }
     /// Highest `seq` committed at or before `at_ms`, 0 if none.
     fn seq_at_time(&self, at_ms: u64) -> Result<u64, StoreError>;
     /// Like `candidates`, against the directory as it was right after event `seq`: may return
