@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `Directory::try_must_change_password`: like `must_change_password`, but a DN that doesn't parse or a failed
+  store read is an error rather than `false`.
+
+### Fixed
+- The must-change-password refusal now fails closed. If a user's own entry can't be read from the store, the
+  operations that refuse a user with a pending change (searches other than of the root DSE, compares, `rights`,
+  history, timeline, `events_after`, adds, modifies, deletes, renames, and setting someone else's password) are
+  refused with the store's error (an internal error; unwillingToPerform for compacted history), where before they
+  went ahead. The user's own password change, which that refusal always allows, now also fails with the error when
+  it gives a new password, rather than skip the "not the password you were given" check. The admin and anonymous
+  are not affected, and a user whose entry doesn't exist is not refused for this. It needs a failing store read for
+  that entry; no way to cause one from outside is known.
+  `must_change_password` still returns `false` on such an error and is meant only as a hint, for example for a
+  UI deciding which page to show.
+
 ## [0.4.20] - 2026-12-05
 
 This release also reaches Talaan 0.6.x installs built without its Cargo.lock (`cargo install talaan` without `--locked`), which take the newest talaan-core 0.4.x: the history filter below applies there too.
