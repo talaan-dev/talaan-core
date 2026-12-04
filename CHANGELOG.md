@@ -9,6 +9,9 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - `EntryStore::compacted_before()`: where compaction cut a store's history (0, the default, when never compacted),
   so a primary can tell its replicas, which must not answer time travel below it either.
+- `EntryStore::raise_compacted_before(seq)`: a replica records its primary's boundary, so its own store refuses time
+  travel below it, as the primary does. It only ever raises the boundary; the default fails, so a store that can't
+  enforce it says so.
 
 ## [0.4.17] - 2026-12-04
 
