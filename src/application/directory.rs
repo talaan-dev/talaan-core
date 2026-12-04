@@ -797,25 +797,34 @@ impl Directory {
     }
 
     /// Whether `dn` must change their password before anything else (`pwdReset: TRUE`), so a
-    /// UI can go straight to the change form after login.
+    /// UI can go straight to the change form after login. A failed read gives `false`: a hint
+    /// only; enforcement uses [`Self::try_must_change_password`].
     pub fn must_change_password(&self, dn: &str) -> bool {
-        self.enforce_must_change
-            && dn::normalize(dn)
-                .ok()
-                .and_then(|d| self.store.get(&d).ok().flatten())
-                .is_some_and(|e| pwd_reset_set(&e))
+        self.try_must_change_password(dn).unwrap_or(false)
+    }
+
+    /// Like [`Self::must_change_password`], but a DN that doesn't parse or a failed read is an
+    /// error, not "no": what enforces the change uses this, so it fails closed.
+    pub fn try_must_change_password(&self, dn: &str) -> Result<bool, DirError> {
+        if !self.enforce_must_change {
+            return Ok(false);
+        }
+        Ok(self
+            .store
+            .get(&dn::normalize(dn)?)?
+            .is_some_and(|e| pwd_reset_set(&e)))
     }
 
     /// Refuse anything but changing their own password to a user whose password was reset.
     fn ensure_no_pending_change(&self, who: &Principal) -> Result<(), DirError> {
-        match who {
-            Principal::User(dn) if self.must_change_password(dn) => {
-                Err(DirError::Unwilling(format!(
-                    "{MUST_CHANGE_FIRST}: it was reset (e.g. `ldappasswd -A -S`, or the web UI)"
-                )))
-            }
-            _ => Ok(()),
+        if let Principal::User(dn) = who
+            && self.try_must_change_password(dn)?
+        {
+            return Err(DirError::Unwilling(format!(
+                "{MUST_CHANGE_FIRST}: it was reset (e.g. `ldappasswd -A -S`, or the web UI)"
+            )));
         }
+        Ok(())
     }
 
     /// The rules every new plain-text password must meet, on every path (Password Modify, LDAP
@@ -2979,7 +2988,7 @@ impl Directory {
             self.bind_via(c, "password_change", &norm, o)?;
             // After a reset, the change must be a real one: not the password they were given.
             if let Some(n) = new
-                && self.must_change_password(&norm)
+                && self.try_must_change_password(&norm)?
                 && (n == o || self.matches_stored(&norm, n)?)
             {
                 return Err(DirError::AttributeError(

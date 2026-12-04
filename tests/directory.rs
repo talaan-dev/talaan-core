@@ -8,6 +8,8 @@ use talaan_core::*;
 #[derive(Default)]
 struct MemStore {
     log: Mutex<Vec<DirectoryEvent>>,
+    /// A DN whose `get` fails, to test what happens when the store can't be read.
+    fail_get: Mutex<Option<String>>,
 }
 
 impl MemStore {
@@ -18,6 +20,9 @@ impl MemStore {
 
 impl EntryStore for MemStore {
     fn get(&self, dn: &str) -> Result<Option<Entry>, StoreError> {
+        if self.fail_get.lock().unwrap().as_deref() == Some(dn) {
+            return Err(StoreError("injected read failure".into()));
+        }
         Ok(self.state().get(dn).cloned())
     }
     fn all(&self) -> Result<Vec<Entry>, StoreError> {
@@ -3552,6 +3557,27 @@ fn a_weaker_argon2_hash_is_remade_at_the_next_login() {
     // It still logs in, and nothing is re-made again.
     d.bind(&Client::default(), bob, "ann-weak-pass-1").unwrap();
     assert_eq!(seen.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn must_change_fails_closed_when_the_entry_cannot_be_read() {
+    let (store, d) = dir_with(|d| d.with_enforce_must_change(true));
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("bob")).unwrap();
+    let bob = "uid=bob,ou=people,dc=x";
+    let generated = d.reset_password(&a, "bob", None, true).unwrap().unwrap();
+    let p = d.bind(&c, bob, &generated).unwrap();
+    *store.fail_get.lock().unwrap() = Some(bob.into());
+    // The hint says no, but enforcement refuses rather than let the search through.
+    assert!(!d.must_change_password(bob));
+    assert!(d.try_must_change_password(bob).is_err());
+    assert!(
+        d.search(&p, "dc=x", Scope::Sub, &all(), &[], None).is_err(),
+        "a search must not pass when the must-change check can't read the entry"
+    );
+    *store.fail_get.lock().unwrap() = None;
+    assert!(d.try_must_change_password(bob).unwrap());
 }
 
 #[test]
