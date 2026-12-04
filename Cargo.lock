@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "argon2",
  "base64",
