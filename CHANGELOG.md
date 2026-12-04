@@ -9,10 +9,10 @@ All notable changes to this project are documented here. The format follows
 ## [0.4.15] - 2026-12-04
 
 ### Security
-- **A replica or a restore no longer brings back values under a protected OID** (security review N1, LOW):
+- **A replica no longer brings back values under a protected OID** (security review N1, LOW):
   `Directory::replicate` drops values stored under the numeric OIDs of `userPassword`, `pwdReset`,
   `pwdAccountLockedTime` and `talaanLockedUntil` (with options or an `OID.` prefix) from the events it imports, and
-  `drop_protected_oids(&mut DirectoryEvent)` does the same for a restore. They came from a server that didn't refuse
+  `drop_protected_oids(&mut DirectoryEvent)` lets a restore do the same (a talaan release calls it for `talaan restore`). They came from a server that didn't refuse
   them yet (0.5.3 or earlier). 0.4.13 already hid such a `userPassword` value from every read; now it isn't stored
   again.
 
