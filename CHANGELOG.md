@@ -11,9 +11,11 @@ All notable changes to this project are documented here. The format follows
   store read is an error rather than `false`.
 
 ### Fixed
-- The must-change-password refusal now fails closed: if the user's entry can't be read when an operation checks
-  whether their password must be changed first, the operation is refused with the storage error, where before it
-  went ahead. This needs a failing store read for that entry; no way to cause one from outside is known.
+- The must-change-password refusal now fails closed. If a user's own entry can't be read from the store, every
+  operation by that user that checks for a pending change (searches, compares, history and timeline reads, and all
+  writes) is refused with the store's error (an internal error; unwillingToPerform for compacted history), where
+  before it went ahead. The admin and anonymous are not affected, and a user whose entry doesn't exist is not
+  refused for this. It needs a failing store read for that entry; no way to cause one from outside is known.
   `must_change_password` still returns `false` on such an error and is meant only as a hint, for example for a
   UI deciding which page to show.
 

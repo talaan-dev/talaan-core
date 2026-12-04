@@ -3572,12 +3572,17 @@ fn must_change_fails_closed_when_the_entry_cannot_be_read() {
     // The hint says no, but enforcement refuses rather than let the search through.
     assert!(!d.must_change_password(bob));
     assert!(d.try_must_change_password(bob).is_err());
-    assert!(
-        d.search(&p, "dc=x", Scope::Sub, &all(), &[], None).is_err(),
-        "a search must not pass when the must-change check can't read the entry"
-    );
+    match d.search(&p, "dc=x", Scope::Sub, &all(), &[], None) {
+        Err(DirError::Internal(m)) => assert!(m.contains("injected read failure"), "{m}"),
+        other => panic!("the failed read must refuse the search: {other:?}"),
+    }
+    // With the read back, the same search gets the ordinary must-change refusal.
     *store.fail_get.lock().unwrap() = None;
     assert!(d.try_must_change_password(bob).unwrap());
+    match d.search(&p, "dc=x", Scope::Sub, &all(), &[], None) {
+        Err(e) => assert!(e.is_password_change_required(), "{e:?}"),
+        Ok(_) => panic!("expected the must-change refusal"),
+    }
 }
 
 #[test]
