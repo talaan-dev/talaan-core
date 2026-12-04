@@ -14,7 +14,8 @@ All notable changes to this project are documented here. The format follows
   a search with `as_of` returns each past state's modifyTimestamp, so stepping through past positions reveals when
   hidden-only changes happened; `Directory::timeline` gives the time of every log position to any reader; and `seq`
   numbers in history are global, so gaps can hint at dropped events (weakly, since other entries' writes also make
-  gaps).
+  gaps); and after `compact`, an entry's first kept event is always listed, so if it changed only hidden attributes
+  its time still shows.
 
 ## [0.4.19] - 2026-12-04
 
