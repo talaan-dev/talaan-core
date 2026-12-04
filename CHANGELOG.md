@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.17] - 2026-12-04
+
 ### Added
 - `Directory::check_login_guards(&Client, dn)`: what the login guards answer for an account from a client without
   checking a password (`Throttled` while the address or the account is locked in memory, as a bind answers before
