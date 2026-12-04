@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.16] - 2026-12-04
+
+### Changed
+- **A failed login no longer answers faster when the stored hash is cheap, missing or can't be checked.** It runs at
+  least one Argon2id check at the configured cost: for an account with a legacy hash (`{SSHA}`, `{CRYPT}`, PBKDF2,
+  bcrypt), with a hash too costly to check, with no password, or with no account at all, as for one with an ordinary
+  hash. A legacy hash still verifies, and is still replaced at the next successful login.
+- **A lock replicated from another member answers like a wrong password** (LDAP 49 `invalidCredentials`, HTTP 401),
+  also after a restart: the login is still refused, the right password too, until the lock expires, and it counts
+  towards this server's account and address lockouts like any failed login. A lock this server counted itself still
+  answers "busy" (LDAP 51, HTTP 429), as before. Both are counted as `locked`.
+- An account with several `userPassword` values gets a log warning (at most every 10 minutes): each login checks
+  every value, so its logins take longer than other accounts'.
+
 ## [0.4.15] - 2026-12-04
 
 ### Security

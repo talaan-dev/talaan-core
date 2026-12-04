@@ -716,6 +716,37 @@ impl Directory {
         self
     }
 
+    /// An account with several `userPassword` values: each login checks every one, so its logins
+    /// take longer than others'. Warn (rate-limited per account) so the operator keeps one.
+    fn report_several_passwords(&self, dn: &str, n: usize) {
+        if self.warn_once(&format!("several:{dn}"))
+            && let Some(warn) = &self.warnings
+        {
+            warn(&format!(
+                "{dn:?} has {n} userPassword values: every login checks each of them, so its \
+                     logins take longer than other accounts'. Set one password (a reset or a \
+                     password change replaces them all)"
+            ));
+        }
+    }
+
+    /// True at most once per 10 minutes per `key` (bounded at 1024 keys), for warnings.
+    fn warn_once(&self, key: &str) -> bool {
+        if self.warnings.is_none() {
+            return false;
+        }
+        let now = (self.clock)();
+        let mut w = self.warned.lock().unwrap_or_else(|e| e.into_inner());
+        if w.get(key).is_some_and(|t| now.saturating_sub(*t) < 600_000) {
+            return false;
+        }
+        if w.len() >= 1024 {
+            w.clear(); // bounded: forget the oldest burst rather than grow
+        }
+        w.insert(key.to_string(), now);
+        true
+    }
+
     /// A stored hash the login couldn't check: count it, and warn (rate-limited per account).
     fn report_skipped_hashes(&self, dn: &str, hashes: &[String]) {
         let Some((c, budget)) = hashes.iter().find_map(|h| password::over_budget(h)) else {
@@ -1199,20 +1230,28 @@ impl Directory {
                 .and_then(|e| e.get("userPassword"))
                 .map(<[String]>::to_vec)
                 .unwrap_or_default();
-            // Every attempt costs one real check, whether or not the account exists, is locked
-            // or has a password, so the answer's timing doesn't reveal any of that.
+            // Every attempt costs a real Argon2id check, whether or not the account exists, is
+            // locked, has a password, or stores one that checks for less (a legacy scheme, a hash
+            // over the budget), so the answer's timing doesn't reveal any of that.
             let mut matched = false;
-            if hashes.is_empty() {
-                password::try_verify_dummy(pw).map_err(busy)?;
-            } else {
-                for h in &hashes {
-                    if password::try_verify(pw, h).map_err(busy)? {
-                        matched = true;
-                        break;
-                    }
+            let mut argon2 = false;
+            for h in &hashes {
+                argon2 |= password::runs_argon2(h);
+                if password::try_verify(pw, h).map_err(busy)? {
+                    matched = true;
+                    break;
                 }
-                if !matched && let Some(e) = &entry {
-                    self.report_skipped_hashes(&dn::normalize(&e.dn)?, &hashes);
+            }
+            if !argon2 {
+                password::try_verify_dummy(pw).map_err(busy)?;
+            }
+            if let Some(e) = &entry {
+                let dn = dn::normalize(&e.dn)?;
+                if hashes.len() > 1 {
+                    self.report_several_passwords(&dn, hashes.len());
+                }
+                if !matched {
+                    self.report_skipped_hashes(&dn, &hashes);
                 }
             }
             let usable = entry.as_ref().is_some_and(|e| {
@@ -1234,19 +1273,17 @@ impl Directory {
                 Ok(p)
             }
             None => {
-                if norm != self.admin_dn
-                    && let Some(until) = self
+                // Locked by a count kept elsewhere (another member, or before a restart): answer
+                // like a wrong password, and count it like one (account and address), the same as
+                // for any other failed login here. Counted as locked for the operator.
+                let locked_elsewhere = norm != self.admin_dn
+                    && self
                         .store
                         .get(&norm)?
                         .and_then(|e| e.first(LOCKED_UNTIL).map(str::to_string))
-                    && until.as_str() > generalized_time(now).as_str()
-                {
-                    kind.set("locked");
+                        .is_some_and(|until| until.as_str() > generalized_time(now).as_str());
+                if locked_elsewhere {
                     self.observer.throttled("bind", "account_locked");
-                    return Err(DirError::Throttled {
-                        reason: "too many failed logins for this account".into(),
-                        retry_ms: self.policy.account_lockout_ms,
-                    });
                 }
                 self.record_bind_failure(&norm, c.ip);
                 if let Some(k) = &ip_key
@@ -1254,7 +1291,11 @@ impl Directory {
                 {
                     self.observer.throttled("bind", "ip_locked");
                 }
-                kind.set("invalid_credentials");
+                kind.set(if locked_elsewhere {
+                    "locked"
+                } else {
+                    "invalid_credentials"
+                });
                 Err(DirError::InvalidCredentials)
             }
         }
