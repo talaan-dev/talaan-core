@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.16] - 2026-12-04
+
 ### Changed
 - **A failed login no longer answers faster when the stored hash is cheap, missing or can't be checked.** It runs at
   least one Argon2id check at the configured cost: for an account with a legacy hash (`{SSHA}`, `{CRYPT}`, PBKDF2,
