@@ -1139,6 +1139,55 @@ fn a_failed_login_costs_one_argon2_check_whatever_is_stored() {
     assert_eq!(cost("uid=two,ou=people,dc=x"), 2);
 }
 
+#[test]
+fn login_guards_answer_as_bind_does_before_its_password_check() {
+    let (_, d) = dir_with(|d| {
+        d.with_bind_policy(BindPolicy {
+            account_failures: 2,
+            account_lockout_ms: 60_000,
+            ip_failures: 3,
+            ip_lockout_ms: 60_000,
+            window_ms: 60_000,
+        })
+    });
+    d.add(&admin(), person("max")).unwrap();
+    d.add(&admin(), person("eve")).unwrap();
+    let from = |ip: &str| Client {
+        ip: Some(ip.parse().unwrap()),
+        ..Client::default()
+    };
+    let (max, eve) = ("uid=max,ou=people,dc=x", "uid=eve,ou=people,dc=x");
+    let throttled = |r: Result<(), DirError>| matches!(r, Err(DirError::Throttled { .. }));
+    assert_eq!(d.check_login_guards(&from("192.0.2.1"), max), Ok(()));
+
+    // The account locks after 2 failures: the guards and a bind (even with the right
+    // password) refuse it, for any address; another account is unaffected.
+    for _ in 0..2 {
+        let _ = d.bind(&from("192.0.2.1"), max, "wrong");
+    }
+    assert!(throttled(d.check_login_guards(&from("192.0.2.9"), max)));
+    assert!(matches!(
+        d.bind(&from("192.0.2.9"), max, "max-password"),
+        Err(DirError::Throttled { .. })
+    ));
+    assert_eq!(d.check_login_guards(&from("192.0.2.9"), eve), Ok(()));
+
+    // The address locks after 3 failures: refused for every account from it, not from others.
+    let _ = d.bind(&from("192.0.2.1"), eve, "wrong");
+    assert!(throttled(d.check_login_guards(&from("192.0.2.1"), eve)));
+    assert!(matches!(
+        d.bind(&from("192.0.2.1"), eve, "eve-password"),
+        Err(DirError::Throttled { .. })
+    ));
+    assert_eq!(d.check_login_guards(&from("192.0.2.9"), eve), Ok(()));
+    assert!(d.bind(&from("192.0.2.9"), eve, "eve-password").is_ok());
+    // A name that isn't a DN is refused, not let through.
+    assert!(
+        d.check_login_guards(&Client::default(), "not a dn")
+            .is_err()
+    );
+}
+
 fn search_one(d: &Directory, who: &Principal, base: &str, attrs: &[&str]) -> Entry {
     let attrs: Vec<String> = attrs.iter().map(|a| a.to_string()).collect();
     d.search(who, base, Scope::Base, &all(), &attrs, None)

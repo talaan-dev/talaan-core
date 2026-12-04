@@ -1125,6 +1125,41 @@ impl Directory {
         format!("uid={},ou=people,{}", dn::escape_value(user), self.suffix())
     }
 
+    /// What the login guards answer for `dn` from `c` without checking a password: `Throttled`
+    /// while the client address or the account is locked in memory, as a bind answers before its
+    /// password check; `Ok(())` otherwise. Cheap (no store read); for callers that reuse an
+    /// earlier successful login, such as the API gateway's decision cache. A lock replicated from
+    /// another member (`talaanLockedUntil`) isn't checked here: it changes the entry, which such
+    /// callers already watch.
+    pub fn check_login_guards(&self, c: &Client, dn: &str) -> Result<(), DirError> {
+        let norm = dn::normalize(dn)?;
+        self.login_guards(c, &norm, (self.clock)())
+    }
+
+    /// The address and account guards a login passes before its password is checked.
+    fn login_guards(&self, c: &Client, norm: &str, now: u64) -> Result<(), DirError> {
+        if let Some(ip) = c.ip {
+            self.ip_guard
+                .check(&format!("ip:{ip}"), now)
+                .map_err(|retry_ms| {
+                    self.observer.throttled("bind", "ip_locked");
+                    DirError::Throttled {
+                        reason: "too many failed logins from this address".into(),
+                        retry_ms,
+                    }
+                })?;
+        }
+        self.account_guard
+            .check(&format!("dn:{norm}"), now)
+            .map_err(|retry_ms| {
+                self.observer.throttled("bind", "account_locked");
+                DirError::Throttled {
+                    reason: "too many failed logins for this account".into(),
+                    retry_ms,
+                }
+            })
+    }
+
     /// Simple bind (RFC 4513 §5.1). Empty DN and password is anonymous. Repeated failures
     /// lock the account and the client IP for a while.
     /// An LDAP bind: `bind_via` with protocol `ldap`.
@@ -1190,26 +1225,8 @@ impl Directory {
         let now = (self.clock)();
         let ip_key = c.ip.map(|ip| format!("ip:{ip}"));
         let acct_key = format!("dn:{norm}");
-        if let Some(k) = &ip_key {
-            self.ip_guard.check(k, now).map_err(|retry_ms| {
-                kind.set("locked");
-                self.observer.throttled("bind", "ip_locked");
-                DirError::Throttled {
-                    reason: "too many failed logins from this address".into(),
-                    retry_ms,
-                }
-            })?;
-        }
-        self.account_guard
-            .check(&acct_key, now)
-            .map_err(|retry_ms| {
-                kind.set("locked");
-                self.observer.throttled("bind", "account_locked");
-                DirError::Throttled {
-                    reason: "too many failed logins for this account".into(),
-                    retry_ms,
-                }
-            })?;
+        self.login_guards(c, &norm, now)
+            .inspect_err(|_| kind.set("locked"))?;
         // A full password-check gate answers "busy" (LDAP 51, HTTP 429), not a failed login.
         let busy = |_| {
             kind.set("busy");

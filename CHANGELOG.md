@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `Directory::check_login_guards(&Client, dn)`: what the login guards answer for an account from a client without
+  checking a password (`Throttled` while the address or the account is locked in memory, as a bind answers before
+  its password check). For callers that reuse an earlier successful login, such as the API gateway's decision cache.
+  A bind uses the same checks.
+
 ## [0.4.16] - 2026-12-04
 
 ### Changed
