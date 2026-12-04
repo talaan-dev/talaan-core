@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `Directory::history` leaves out, for anyone but the admin, a change only to attributes the rules hide from them,
+  so its time and author no longer show that a hidden attribute changed. modifyTimestamp and modifiersName, stamped
+  on every write, don't count as a change. Additions, renames and deletions are always listed. Known limitations:
+  an entry's current modifyTimestamp, if the rules let you read it, still shows when it last changed, hidden or not;
+  a search with `as_of` returns each past state's modifyTimestamp, so stepping through past positions reveals when
+  hidden-only changes happened; `Directory::timeline` gives the time of every log position to any reader; and `seq`
+  numbers in history are global, so gaps can hint at dropped events (weakly, since other entries' writes also make
+  gaps).
+
 ## [0.4.19] - 2026-12-04
 
 ### Added
@@ -14,12 +24,6 @@ All notable changes to this project are documented here. The format follows
   which applies them together: values under protected OIDs are dropped as by `replicate`, and accounts unlocked by
   the batch and the event sinks follow only once the store has it, so with an atomic store a failed batch leaves no
   trace. For installing a Raft snapshot safely.
-
-### Changed
-- `Directory::history` leaves out, for anyone but the admin, a change only to attributes the rules hide from them,
-  so its time and author no longer show that a hidden attribute changed. modifyTimestamp and modifiersName, stamped
-  on every write, don't count as a change. Additions, renames and deletions are always listed. Known limitation: an
-  entry's current modifyTimestamp, if the rules let you read it, still shows when it last changed, hidden or not.
 
 ## [0.4.18] - 2026-12-04
 
