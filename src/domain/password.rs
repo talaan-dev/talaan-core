@@ -414,6 +414,27 @@ pub fn try_hash(plain: &str) -> Result<String, Busy> {
     gate().try_run(|| argon2_hash(plain))
 }
 
+thread_local! {
+    static ARGON2_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Argon2id checks run on this thread so far (each runs on the calling thread). For tests that
+/// a login costs the same whatever is stored; not a metric.
+#[doc(hidden)]
+pub fn argon2_checks_on_this_thread() -> u64 {
+    ARGON2_CHECKS.with(std::cell::Cell::get)
+}
+
+/// Whether checking `stored` runs Argon2id: an `{ARGON2}` value within the caps and the memory
+/// budget. A legacy scheme, an unknown one, or a hash over the budget checks for less.
+pub fn runs_argon2(stored: &str) -> bool {
+    stored
+        .strip_prefix(PREFIX)
+        .and_then(|phc| PasswordHash::new(phc).ok())
+        .and_then(|h| stored_cost(&h))
+        .is_some_and(|c| c.within_max() && weight(&c).is_some())
+}
+
 fn check(plain: &str, stored: &str, run: impl FnOnce(usize, &dyn Fn() -> bool) -> bool) -> bool {
     let Some(phc) = stored.strip_prefix(PREFIX) else {
         #[cfg(feature = "legacy-hashes")]
@@ -432,6 +453,7 @@ fn check(plain: &str, stored: &str, run: impl FnOnce(usize, &dyn Fn() -> bool) -
         return false;
     };
     run(w, &|| {
+        ARGON2_CHECKS.with(|n| n.set(n.get() + 1));
         Argon2::default()
             .verify_password(plain.as_bytes(), &h)
             .is_ok()

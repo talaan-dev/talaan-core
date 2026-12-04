@@ -999,6 +999,146 @@ fn failed_logins_on_a_cluster_follower_lock_the_account_through_the_leader() {
     ));
 }
 
+#[test]
+fn a_lock_from_elsewhere_answers_like_a_wrong_password() {
+    // A server that didn't count the failures itself (another member, or this one after a
+    // restart) sees only the replicated `talaanLockedUntil`: there, a login to the locked
+    // account answers and counts like any failed login.
+    let policy = BindPolicy {
+        account_failures: 2,
+        account_lockout_ms: 60_000,
+        ip_failures: 0,
+        ip_lockout_ms: 0,
+        window_ms: 60_000,
+    };
+    let store = Arc::new(MemStore::default());
+    let open = || {
+        Directory::new(store.clone(), vec![], "dc=x", "cn=admin,dc=x", ADMIN_PW)
+            .unwrap()
+            .with_bind_policy(policy)
+    };
+    let first = open();
+    first.bootstrap(&["dc=x".into()]).unwrap();
+    first.add(&admin(), person("max")).unwrap();
+    let c = Client::default();
+    for _ in 0..2 {
+        let _ = first.bind(&c, "uid=max,ou=people,dc=x", "wrong");
+    }
+    // Locked where it was counted, as before: "busy", for a real name and a made-up one alike.
+    assert!(matches!(
+        first.bind(&c, "uid=max,ou=people,dc=x", "wrong"),
+        Err(DirError::Throttled { .. })
+    ));
+
+    let restarted = open();
+    assert_eq!(
+        restarted.bind(&c, "uid=max,ou=people,dc=x", "wrong"),
+        Err(DirError::InvalidCredentials),
+        "a replicated lock answers like a wrong password"
+    );
+    assert_eq!(
+        restarted.bind(&c, "uid=nobody,ou=people,dc=x", "wrong"),
+        Err(DirError::InvalidCredentials)
+    );
+    // Still locked: the right password is refused too, until the lock expires.
+    assert_eq!(
+        restarted.bind(&c, "uid=max,ou=people,dc=x", "max-password"),
+        Err(DirError::InvalidCredentials)
+    );
+
+    // Counted like any failed login there too, so the lockout that follows doesn't tell them
+    // apart either: 49, 49, then this server's own lock (51), for both names.
+    let fresh = open();
+    for dn in ["uid=max,ou=people,dc=x", "uid=nobody,ou=people,dc=x"] {
+        let answers: Vec<bool> = (0..4)
+            .map(|_| matches!(fresh.bind(&c, dn, "wrong"), Err(DirError::Throttled { .. })))
+            .collect();
+        assert_eq!(answers, [false, false, true, true], "{dn}: 49, 49, 51, 51");
+    }
+
+    // And towards the address lockout: tries against the locked account trip it.
+    let by_ip = Directory::new(store.clone(), vec![], "dc=x", "cn=admin,dc=x", ADMIN_PW)
+        .unwrap()
+        .with_bind_policy(BindPolicy {
+            account_failures: 100,
+            ip_failures: 2,
+            ip_lockout_ms: 60_000,
+            ..policy
+        });
+    let from = Client {
+        ip: Some("192.0.2.7".parse().unwrap()),
+        ..Client::default()
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            by_ip.bind(&from, "uid=max,ou=people,dc=x", "wrong"),
+            Err(DirError::InvalidCredentials)
+        );
+    }
+    assert!(
+        matches!(
+            by_ip.bind(&from, "uid=nobody,ou=people,dc=x", "wrong"),
+            Err(DirError::Throttled { .. })
+        ),
+        "the address is locked"
+    );
+}
+
+#[test]
+fn a_failed_login_costs_one_argon2_check_whatever_is_stored() {
+    let (store, d) = dir_with(|d| d);
+    // Stored as they may be after a migration or by an older version (an import would refuse
+    // the over-budget hash today): written to the log directly.
+    let put = |uid: &str, values: &[&str]| {
+        let mut e = person(uid);
+        e.set(
+            "userPassword",
+            values.iter().map(|v| v.to_string()).collect(),
+        );
+        store
+            .commit_batch(vec![PendingEvent {
+                at_ms: 1,
+                actor: "cn=admin,dc=x".into(),
+                dn: e.dn.clone(),
+                kind: EventKind::Added,
+                entry: Some(e),
+                from: None,
+            }])
+            .unwrap();
+    };
+    use talaan_core::domain::password;
+    let argon2 = password::hash("not-the-password");
+    let other = password::hash("not-this-either");
+    let ssha = "{SSHA}t1tCpPeFPvlK78E0HDsx0TF3pTQBAgMEBQYHCA==";
+    // Over the caps (2 GiB): never checked.
+    let huge = "{ARGON2}$argon2id$v=19$m=2097152,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
+    put("one", &[&argon2]);
+    put("legacy", &[ssha]);
+    put("huge", &[huge]);
+    put("unknown", &["{MD4}abc"]);
+    put("nopw", &[]);
+    put("two", &[&argon2, &other]);
+    let c = Client::default();
+    let cost = |dn: &str| {
+        let before = password::argon2_checks_on_this_thread();
+        assert_eq!(
+            d.bind(&c, dn, "wrong"),
+            Err(DirError::InvalidCredentials),
+            "{dn}"
+        );
+        password::argon2_checks_on_this_thread() - before
+    };
+    for uid in ["nobody", "one", "legacy", "huge", "unknown", "nopw"] {
+        assert_eq!(
+            cost(&format!("uid={uid},ou=people,dc=x")),
+            1,
+            "a failed login as {uid} costs exactly one Argon2id check"
+        );
+    }
+    // Several values: each is checked (none is dropped); the warning names the account.
+    assert_eq!(cost("uid=two,ou=people,dc=x"), 2);
+}
+
 fn search_one(d: &Directory, who: &Principal, base: &str, attrs: &[&str]) -> Entry {
     let attrs: Vec<String> = attrs.iter().map(|a| a.to_string()).collect();
     d.search(who, base, Scope::Base, &all(), &attrs, None)
