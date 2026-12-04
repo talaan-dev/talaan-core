@@ -2338,6 +2338,53 @@ impl Directory {
         Ok(done)
     }
 
+    /// Apply events replicated from the primary (a snapshot, a page), together: the store
+    /// imports them with [`EntryStore::import_batch`], and only once it has, accounts unlocked
+    /// by them are let in and the event sinks hear of them. So with a store whose
+    /// `import_batch` is atomic, a failed batch changes nothing at all, in the store or here.
+    pub fn replicate_batch(&self, evs: &[DirectoryEvent]) -> Result<(), DirError> {
+        let Some(last) = evs.last() else {
+            return Ok(());
+        };
+        let last_seq = last.seq;
+        // A primary on an older version may send values written under a protected OID.
+        let clean: Vec<DirectoryEvent> = evs
+            .iter()
+            .map(|ev| {
+                let mut ev = ev.clone();
+                drop_protected_oids(&mut ev);
+                ev
+            })
+            .collect();
+        let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        // Each event's "before": the store's state, or what an earlier event of this batch left.
+        let mut now: std::collections::HashMap<String, Option<Entry>> =
+            std::collections::HashMap::new();
+        let mut before = Vec::with_capacity(clean.len());
+        for ev in &clean {
+            let b = match now.get(&ev.dn) {
+                Some(b) => b.clone(),
+                None => self.store.get(&ev.dn)?,
+            };
+            before.push(b);
+            if let Some(from) = &ev.from {
+                now.insert(from.clone(), None);
+            }
+            now.insert(ev.dn.clone(), ev.entry.clone());
+        }
+        self.store.import_batch(&clean)?;
+        for (ev, b) in clean.iter().zip(&before) {
+            self.note_unlock(&ev.dn, b.as_ref(), ev.entry.as_ref());
+        }
+        for ev in &clean {
+            for s in &self.sinks {
+                s.publish(ev);
+            }
+        }
+        self.signal(last_seq);
+        Ok(())
+    }
+
     /// Apply an event replicated from the primary.
     pub fn replicate(&self, ev: &DirectoryEvent) -> Result<(), DirError> {
         // A primary on an older version may send values written under a protected OID.

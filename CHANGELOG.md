@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `EntryStore::import_batch(&[DirectoryEvent])`: several imported events, all or nothing (a store should override it
+  with one transaction; the default imports them one by one and says it isn't atomic), and
+  `Directory::replicate_batch`, which applies them together: values under protected OIDs are dropped as by
+  `replicate`, and accounts unlocked by the batch and the event sinks follow only once the store has it, so a failed
+  batch leaves no trace. For installing a Raft snapshot safely.
+
 ## [0.4.18] - 2026-12-04
 
 ### Added

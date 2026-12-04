@@ -1188,6 +1188,92 @@ fn login_guards_answer_as_bind_does_before_its_password_check() {
     );
 }
 
+/// A batch from the primary is applied together, and its side effects (accounts unlocked, the
+/// event sinks) follow only once the store has it: a failed batch leaves no trace here.
+#[test]
+fn a_replicated_batch_unlocks_and_notifies_only_once_stored() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Count(AtomicUsize);
+    impl EventSink for Count {
+        fn publish(&self, _: &DirectoryEvent) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let heard = Arc::new(Count(AtomicUsize::new(0)));
+    let store = Arc::new(MemStore::default());
+    let policy = BindPolicy {
+        account_failures: 2,
+        account_lockout_ms: 60_000,
+        ip_failures: 0,
+        ip_lockout_ms: 0,
+        window_ms: 60_000,
+    };
+    // The entry comes from a writer; the batch is applied on a replica, where failed binds lock
+    // the account in memory only (the store never holds the lock).
+    let w = Directory::new(store.clone(), vec![], "dc=x", "cn=admin,dc=x", ADMIN_PW).unwrap();
+    w.bootstrap(&["dc=x".into()]).unwrap();
+    w.add(&admin(), person("max")).unwrap();
+    let d = Directory::new(
+        store.clone(),
+        vec![heard.clone() as Arc<dyn EventSink>],
+        "dc=x",
+        "cn=admin,dc=x",
+        ADMIN_PW,
+    )
+    .unwrap()
+    .with_bind_policy(policy)
+    .read_only("ldap://primary".into());
+    let max = "uid=max,ou=people,dc=x";
+    let c = Client::default();
+    for _ in 0..2 {
+        let _ = d.bind(&c, max, "wrong");
+    }
+    let locked = |d: &Directory| {
+        matches!(
+            d.bind(&c, max, "max-password"),
+            Err(DirError::Throttled { .. })
+        )
+    };
+    assert!(locked(&d), "locked in memory here");
+    let base = heard.0.load(Ordering::SeqCst);
+    let head = store.head().unwrap();
+    let state = store.get(max).unwrap().unwrap();
+    assert!(
+        state.get(LOCKED_UNTIL).is_none(),
+        "the store never had the lock"
+    );
+    let ev = |seq: u64, entry: Entry| DirectoryEvent {
+        seq,
+        at_ms: 1,
+        actor: "cn=admin,dc=x".into(),
+        dn: max.into(),
+        kind: EventKind::Modified,
+        entry: Some(entry),
+        from: None,
+    };
+    let with_lock = state.clone().with(LOCKED_UNTIL, &["29991231000000Z"]);
+
+    // A batch the store refuses (a gap before its first event): nothing stored, nobody told,
+    // and the account still locked here.
+    let bad = [ev(head + 2, with_lock.clone()), ev(head + 3, state.clone())];
+    assert!(d.replicate_batch(&bad).is_err());
+    assert_eq!(store.head().unwrap(), head);
+    assert_eq!(
+        heard.0.load(Ordering::SeqCst),
+        base,
+        "no sink heard of a failed batch"
+    );
+    assert!(locked(&d), "a failed batch unlocks nobody");
+
+    // The primary locked and then unlocked it within one batch: the unlock is seen against the
+    // batch's own earlier event (the store never had the lock), and lets the account in.
+    let good = [ev(head + 1, with_lock), ev(head + 2, state)];
+    d.replicate_batch(&good).unwrap();
+    assert_eq!(store.head().unwrap(), head + 2);
+    assert_eq!(heard.0.load(Ordering::SeqCst), base + 2);
+    assert!(!locked(&d), "unlocked by the batch");
+}
+
 fn search_one(d: &Directory, who: &Principal, base: &str, attrs: &[&str]) -> Entry {
     let attrs: Vec<String> = attrs.iter().map(|a| a.to_string()).collect();
     d.search(who, base, Scope::Base, &all(), &attrs, None)
