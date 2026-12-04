@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.20] - 2026-12-05
+
+This release also reaches Talaan 0.6.x installs built without its Cargo.lock (`cargo install talaan` without `--locked`), which take the newest talaan-core 0.4.x: the history filter below applies there too.
+
 ### Changed
 - `Directory::history` leaves out, for anyone but the admin, a change only to attributes the rules hide from them,
   so its time and author no longer show that a hidden attribute changed. modifyTimestamp and modifiersName, stamped
