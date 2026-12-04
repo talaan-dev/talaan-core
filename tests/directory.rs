@@ -2572,6 +2572,54 @@ fn your_own_history_hides_what_the_rules_hide() {
 }
 
 #[test]
+fn your_own_history_leaves_out_changes_you_cannot_see() {
+    // Users read cn and sn of people, plus who changed them and when (as sync tools need),
+    // which every write stamps; no built-in rules.
+    let attrs = ["cn", "sn", "modifyTimestamp", "modifiersName"];
+    let rules = vec![AclRule::new("ou=people,dc=x", "users", &["read"], Some(&attrs)).unwrap()];
+    // A second passes between writes, so each one stamps a new modifyTimestamp.
+    fn ticking() -> u64 {
+        static NOW: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1_700_000_000_000);
+        NOW.fetch_add(1000, std::sync::atomic::Ordering::Relaxed)
+    }
+    let (_, d) = dir_with(|d| d.with_acl(rules, false).with_clock(ticking));
+    let a = admin();
+    let me_dn = "uid=hh,ou=people,dc=x";
+    d.add(&a, person("hh").with("employeeNumber", &["1"]))
+        .unwrap();
+    let set = |attr: &str, v: &str| {
+        d.modify(
+            &a,
+            me_dn,
+            &[Modification::Replace(attr.into(), vec![v.into()])],
+        )
+        .unwrap();
+    };
+    set("employeeNumber", "2"); // hidden from hh
+    set("sn", "Changed"); // visible to hh
+    set("employeeNumber", "3"); // hidden from hh
+    let me = d.bind(&Client::default(), me_dn, "hh-password").unwrap();
+    let kinds = |who, dn| {
+        d.history(who, dn)
+            .unwrap()
+            .iter()
+            .map(|ev| ev.kind)
+            .collect::<Vec<_>>()
+    };
+    use talaan_core::domain::event::EventKind::*;
+    assert_eq!(kinds(&me, me_dn), [Added, Modified], "only the sn change");
+    // The admin sees every event.
+    assert_eq!(kinds(&a, me_dn), [Added, Modified, Modified, Modified]);
+    // Rename and delete are always shown.
+    d.rename(&a, me_dn, "uid=hh2", true, None).unwrap();
+    let me_dn = "uid=hh2,ou=people,dc=x";
+    let me = d.bind(&Client::default(), me_dn, "hh-password").unwrap();
+    d.delete(&a, me_dn).unwrap();
+    assert_eq!(kinds(&me, me_dn), [Renamed, Deleted]);
+}
+
+#[test]
 fn the_timeline_spans_the_log() {
     let (_, d) = dir_with(|d| d);
     let a = admin();

@@ -13,6 +13,12 @@ All notable changes to this project are documented here. The format follows
   the batch and the event sinks follow only once the store has it, so with an atomic store a failed batch leaves no
   trace. For installing a Raft snapshot safely.
 
+### Changed
+- `Directory::history` leaves out, for anyone but the admin, a change only to attributes the rules hide from them,
+  so its time and author no longer show that a hidden attribute changed. modifyTimestamp and modifiersName, stamped
+  on every write, don't count as a change. Additions, renames and deletions are always listed. Known limitation: an
+  entry's current modifyTimestamp, if the rules let you read it, still shows when it last changed, hidden or not.
+
 ## [0.4.18] - 2026-12-04
 
 ### Added
