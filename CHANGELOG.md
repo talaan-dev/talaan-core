@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.19] - 2026-12-04
+
 ### Added
 - `EntryStore::import_batch(&[DirectoryEvent])`: several imported events, all or nothing. A store should override it
   with one transaction; the default imports them one by one and isn't atomic. And `Directory::replicate_batch`,
