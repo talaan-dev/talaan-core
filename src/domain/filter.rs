@@ -73,11 +73,38 @@ impl Filter {
         }
     }
 
+    /// True only when the filter evaluates to TRUE; FALSE and Undefined both mean no match.
     pub fn matches(&self, e: &Entry) -> bool {
+        self.eval(e) == Some(true)
+    }
+
+    /// RFC 4511 §4.5.1.7 three-valued result: `None` is Undefined.
+    fn eval(&self, e: &Entry) -> Option<bool> {
         match self {
-            Filter::And(fs) => fs.iter().all(|f| f.matches(e)),
-            Filter::Or(fs) => fs.iter().any(|f| f.matches(e)),
-            Filter::Not(f) => !f.matches(e),
+            // AND: FALSE if any is FALSE, else Undefined if any is Undefined, else TRUE. OR is the dual.
+            Filter::And(fs) => fs
+                .iter()
+                .try_fold(Some(true), |acc, f| match f.eval(e) {
+                    Some(false) => Err(()),
+                    r => Ok(acc.and(r)),
+                })
+                .unwrap_or(Some(false)),
+            Filter::Or(fs) => fs
+                .iter()
+                .try_fold(Some(false), |acc, f| match f.eval(e) {
+                    Some(true) => Err(()),
+                    r => Ok(acc.and(r)),
+                })
+                .unwrap_or(Some(true)),
+            Filter::Not(f) => f.eval(e).map(|b| !b),
+            Filter::Undefined => None,
+            _ => Some(self.leaf(e)),
+        }
+    }
+
+    fn leaf(&self, e: &Entry) -> bool {
+        match self {
+            Filter::And(_) | Filter::Or(_) | Filter::Not(_) => unreachable!("handled in eval"),
             // Every entry has an objectClass; clients use (objectClass=*) to mean "all".
             Filter::Present(a) => a.eq_ignore_ascii_case("objectclass") || e.get(a).is_some(),
             Filter::Equal(a, v) => e.has_value(a, v),
@@ -270,6 +297,37 @@ mod tests {
         ]);
         assert!(and.matches(&e));
         assert!(!Filter::Undefined.matches(&e));
+    }
+
+    #[test]
+    fn undefined_is_three_valued() {
+        let mut e = Entry::new("uid=alice,ou=people,dc=example,dc=org");
+        e.set("uid", vec!["alice".into()]);
+        let u = || Filter::Undefined;
+        let t = || Filter::Equal("uid".into(), "alice".into());
+        let f = || Filter::Equal("uid".into(), "bob".into());
+        let not = |x: Filter| Filter::Not(Box::new(x));
+        // NOT of Undefined is Undefined, so it matches nothing (it matched everything before).
+        assert!(!not(u()).matches(&e));
+        assert!(!not(not(u())).matches(&e));
+        assert!(!Filter::And(vec![t(), u()]).matches(&e));
+        assert!(!not(Filter::And(vec![t(), u()])).matches(&e));
+        // AND with a FALSE operand is FALSE whatever else it holds, so its NOT is TRUE.
+        assert!(not(Filter::And(vec![f(), u()])).matches(&e));
+        // OR with a TRUE operand is TRUE; with only FALSE and Undefined it is Undefined.
+        assert!(Filter::Or(vec![u(), t()]).matches(&e));
+        assert!(!Filter::Or(vec![u(), f()]).matches(&e));
+        assert!(!not(Filter::Or(vec![u(), f()])).matches(&e));
+        // Empty AND is TRUE and empty OR is FALSE (RFC 4526), unchanged.
+        assert!(Filter::And(vec![]).matches(&e));
+        assert!(!Filter::Or(vec![]).matches(&e));
+        assert!(not(Filter::Or(vec![])).matches(&e));
+        // The AD "enabled users" filter uses an extensible rule Talaan does not know: it now matches nothing.
+        assert!(
+            !parse("(!(userAccountControl:1.2.840.113556.1.4.803:=2))")
+                .unwrap()
+                .matches(&e)
+        );
     }
 
     #[test]
