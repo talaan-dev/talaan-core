@@ -1,6 +1,8 @@
 //! Search filters (RFC 4511 §4.5.1), independent of any wire format.
 
 use super::entry::Entry;
+use super::matching;
+use std::cmp::Ordering;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
@@ -72,36 +74,28 @@ fn values<'a>(e: &'a Entry, attr: &str) -> &'a [String] {
     e.get(attr).unwrap_or(&[])
 }
 
-fn substring_match(
-    v: &str,
-    initial: &Option<String>,
-    any: &[String],
-    last: &Option<String>,
-) -> bool {
-    let v = v.to_lowercase();
-    let mut rest = v.as_str();
-    if let Some(i) = initial {
-        match rest.strip_prefix(i.to_lowercase().as_str()) {
-            Some(r) => rest = r,
-            None => return false,
-        }
-    }
-    for a in any {
-        let a = a.to_lowercase();
-        match rest.find(&a) {
-            Some(p) => rest = &rest[p + a.len()..],
-            None => return false,
-        }
-    }
-    last.as_ref()
-        .is_none_or(|l| rest.ends_with(&l.to_lowercase()))
-}
-
-/// Compare as integers when both sides parse, else case-insensitively as text.
-fn order(a: &str, b: &str) -> std::cmp::Ordering {
+/// Ordering for an attribute with no ordering rule (decision 2 in the design): compare as
+/// integers when both sides parse, else case-insensitively as text.
+fn order(a: &str, b: &str) -> Ordering {
     match (a.parse::<i64>(), b.parse::<i64>()) {
         (Ok(x), Ok(y)) => x.cmp(&y),
         _ => a.to_lowercase().cmp(&b.to_lowercase()),
+    }
+}
+
+/// `>=` or `<=` over the values of `attr`. An assertion value that is not valid for the
+/// attribute's ordering rule is Undefined.
+fn ordered(e: &Entry, attr: &str, q: &str, keep: fn(Ordering) -> bool) -> Option<bool> {
+    match matching::ordering_rule(attr) {
+        Some(rule) => {
+            rule.canonical(q)?;
+            Some(
+                values(e, attr)
+                    .iter()
+                    .any(|x| matching::compare(rule, x, q).is_some_and(keep)),
+            )
+        }
+        None => Some(values(e, attr).iter().any(|x| keep(order(x, q)))),
     }
 }
 
@@ -147,26 +141,33 @@ impl Filter {
                 .unwrap_or(Some(true)),
             Filter::Not(f) => f.eval(e).map(|b| !b),
             Filter::Undefined => None,
-            _ => Some(self.leaf(e)),
+            _ => self.leaf(e),
         }
     }
 
-    fn leaf(&self, e: &Entry) -> bool {
-        match self {
+    fn leaf(&self, e: &Entry) -> Option<bool> {
+        Some(match self {
             Filter::And(_) | Filter::Or(_) | Filter::Not(_) => unreachable!("handled in eval"),
             // Every entry has an objectClass; clients use (objectClass=*) to mean "all".
             Filter::Present(a) => a.eq_ignore_ascii_case("objectclass") || e.get(a).is_some(),
-            Filter::Equal(a, v) => e.has_value(a, v),
+            Filter::Equal(a, v) => {
+                // An assertion value the rule cannot read is Undefined (RFC 4511 4.5.1.7).
+                matching::rules_for(a).canonical(v)?;
+                e.has_matching_value(a, v)
+            }
             Filter::Substring {
                 attr,
                 initial,
                 any,
                 last,
-            } => values(e, attr)
-                .iter()
-                .any(|v| substring_match(v, initial, any, last)),
-            Filter::GreaterOrEqual(a, v) => values(e, a).iter().any(|x| order(x, v).is_ge()),
-            Filter::LessOrEqual(a, v) => values(e, a).iter().any(|x| order(x, v).is_le()),
+            } => {
+                let rule = matching::rules_for(attr);
+                values(e, attr)
+                    .iter()
+                    .any(|v| matching::substring(rule, v, initial.as_deref(), any, last.as_deref()))
+            }
+            Filter::GreaterOrEqual(a, v) => return ordered(e, a, v, Ordering::is_ge),
+            Filter::LessOrEqual(a, v) => return ordered(e, a, v, Ordering::is_le),
             // A value that is not an integer does not match; negative AD values are 32-bit signed.
             Filter::Bits { attr, mask, all } => values(e, attr).iter().any(|v| {
                 int(v).is_some_and(|n| {
@@ -177,8 +178,8 @@ impl Filter {
                     }
                 })
             }),
-            Filter::Undefined => false, // eval returns None first; kept total so no arm panics
-        }
+            Filter::Undefined => return None,
+        })
     }
 }
 

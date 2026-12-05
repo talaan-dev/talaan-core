@@ -1,5 +1,6 @@
 //! Directory entries and the changes that can be applied to them.
 
+use super::matching;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -144,9 +145,24 @@ impl Entry {
         }
     }
 
+    /// Whether a value is held exactly as written (`same`). Write-path and authorization checks
+    /// use this; filters and compare use `has_matching_value`.
     pub fn has_value(&self, name: &str, value: &str) -> bool {
         self.get(name)
             .is_some_and(|vs| vs.iter().any(|v| same(name, v, value)))
+    }
+
+    /// Whether a value matches `value` under the attribute's matching rule (RFC 4517). A stored
+    /// value that is not valid for the rule never matches.
+    pub fn has_matching_value(&self, name: &str, value: &str) -> bool {
+        let rule = matching::rules_for(name);
+        let Some(want) = rule.canonical(value) else {
+            return false;
+        };
+        self.get(name).is_some_and(|vs| {
+            vs.iter()
+                .any(|v| rule.canonical(v).as_deref() == Some(want.as_str()))
+        })
     }
 
     /// Apply one modification (RFC 4511 §4.6). Returns an error message on a rule violation.

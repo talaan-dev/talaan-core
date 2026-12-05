@@ -2217,7 +2217,7 @@ impl Directory {
         {
             return Err(DirError::InsufficientAccess);
         }
-        Ok(e.has_value(attr, value))
+        Ok(e.has_matching_value(attr, value))
     }
 
     /// Who changed an entry, when, and what it looked like after each change. Anyone but the
