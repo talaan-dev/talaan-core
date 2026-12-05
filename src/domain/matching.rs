@@ -293,6 +293,11 @@ fn time(raw: &str) -> Option<String> {
     };
     let (carry, frac) = scaled_fraction(frac, unit);
     let secs = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s - offset + carry;
+    // The UTC year must be 0000..=9999: outside that, the text would not print or order as four digits.
+    if !(days_from_civil(0, 1, 1) * 86_400..days_from_civil(10_000, 1, 1) * 86_400).contains(&secs)
+    {
+        return Some(format!("?{raw}"));
+    }
     let base = civil_string(secs);
     let frac = frac.trim_end_matches('0');
     // Written back as the UTC form `…Z`, so the canonical form is itself a valid time.
@@ -397,6 +402,24 @@ fn unique_member_key(raw: &str) -> Option<String> {
 }
 
 /// The DN canonical form, for matching only (design 2.2.3). Attribute names are lower-cased,
+/// Trims the spaces around an RDN value, but not a space that is escaped (`a\ ` keeps its space).
+fn trim_value(v: &str) -> &str {
+    let v = v.trim_start_matches(' ');
+    let mut end = v.len();
+    while end > 0 && v.as_bytes()[end - 1] == b' ' {
+        let backslashes = v[..end - 1]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if backslashes % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &v[..end]
+}
+
 /// RDN values are unescaped and folded by their attribute's rule, multi-valued RDNs are sorted,
 /// and the result is escaped again. Accepts every string `dn::normalize` accepts.
 pub fn dn_key(raw: &str) -> Option<String> {
@@ -416,7 +439,7 @@ pub fn dn_key(raw: &str) -> Option<String> {
         let mut comps = Vec::with_capacity(parts.len());
         for part in parts {
             let (attr, value) = part.split_once('=')?;
-            let (attr, value) = (attr.trim().to_ascii_lowercase(), value.trim());
+            let (attr, value) = (attr.trim().to_ascii_lowercase(), trim_value(value));
             if attr.is_empty() || value.is_empty() {
                 return None;
             }
@@ -526,6 +549,18 @@ mod tests {
         );
         assert_eq!(Rule::Time.canonical("2026"), None);
         assert_eq!(Rule::Time.canonical("20261205120000"), None);
+        // UTC year 0000..=9999 only: 0000-01-01 +0100 is year -1 in UTC, so it keeps the `?` form.
+        let in_range = Rule::Time.canonical("000001010000Z").unwrap();
+        assert_eq!(
+            Rule::Time.canonical(&in_range).as_deref(),
+            Some(in_range.as_str())
+        );
+        assert!(
+            Rule::Time
+                .canonical("000001010000+0100")
+                .unwrap()
+                .starts_with('?')
+        );
     }
 
     #[test]
@@ -534,6 +569,10 @@ mod tests {
         assert_eq!(k("cn=a, o=x"), k("cn=a,o=x"));
         assert_eq!(k("CN=A,O=X"), k("cn=a,o=x"));
         assert_eq!(k(r"cn=a\2Cb"), k(r"cn=a\,b"));
+        // An escaped trailing space is part of the value; an unescaped one is trimmed.
+        assert_eq!(k(r"cn=a\ ,o=x"), k("cn=a,o=x"));
+        assert_eq!(k("cn=a ,o=x"), k("cn=a,o=x"));
+        assert_eq!(trim_value(r"a\\ "), r"a\\");
         assert_eq!(k("cn=a+sn=b"), k("sn=b+cn=a"));
         assert_ne!(k("cn=a,o=x"), k("cn=a,o=y"));
         assert_eq!(dn_key("").as_deref(), Some(""));

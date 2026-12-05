@@ -88,7 +88,9 @@ fn order(a: &str, b: &str) -> Ordering {
 fn ordered(e: &Entry, attr: &str, q: &str, keep: fn(Ordering) -> bool) -> Option<bool> {
     match matching::ordering_rule(attr) {
         Some(rule) => {
-            rule.canonical(q)?;
+            // Checked before the loop: an out-of-range date must be Undefined even when no entry
+            // holds the attribute, or NOT would flip it to true.
+            matching::compare(rule, q, q)?;
             Some(
                 values(e, attr)
                     .iter()
@@ -162,6 +164,10 @@ impl Filter {
                 last,
             } => {
                 let rule = matching::rules_for(attr);
+                // Substrings exist only for text rules; any other attribute is Undefined (RFC 4511 4.5.1.7).
+                if !rule.is_text() {
+                    return None;
+                }
                 values(e, attr)
                     .iter()
                     .any(|v| matching::substring(rule, v, initial.as_deref(), any, last.as_deref()))
@@ -535,5 +541,76 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn unreadable_assertions_are_undefined_even_under_not() {
+        let e = alice();
+        let bare = Entry::new("uid=b,dc=x").with("uid", &["b"]);
+        for s in ["(uidNumber=abc)", "(!(uidNumber=abc))"] {
+            assert_eq!(parse(s).unwrap().eval(&e), None, "{s}");
+        }
+        // An out-of-range date is Undefined whether or not the entry holds the attribute, so NOT
+        // cannot turn it into a match.
+        let not_after = parse("(!(createTimestamp>=20261305120000Z))").unwrap();
+        assert!(!not_after.matches(&bare));
+        let stamped = bare.clone().with("createTimestamp", &["20261205120000Z"]);
+        assert!(!not_after.matches(&stamped));
+    }
+
+    #[test]
+    fn ordering_on_integer_and_time_through_filters() {
+        let e = alice().with("createTimestamp", &["20261205120000Z"]);
+        assert!(parse("(uidNumber>=1000)").unwrap().matches(&e));
+        assert!(parse("(uidNumber<=1001)").unwrap().matches(&e));
+        assert!(!parse("(uidNumber<=1000)").unwrap().matches(&e));
+        // Integers order numerically, not as text: "9" is below "1001".
+        let numeric = Entry::new("uid=n,dc=x").with("uidNumber", &["9"]);
+        assert!(!parse("(uidNumber>=1001)").unwrap().matches(&numeric));
+        assert!(
+            parse("(createTimestamp>=20261205120000Z)")
+                .unwrap()
+                .matches(&e)
+        );
+        assert!(
+            parse("(createTimestamp<=20261205120000Z)")
+                .unwrap()
+                .matches(&e)
+        );
+        assert!(
+            !parse("(createTimestamp>=20261205120001Z)")
+                .unwrap()
+                .matches(&e)
+        );
+        assert!(
+            parse("(!(createTimestamp>=20261205120001Z))")
+                .unwrap()
+                .matches(&e)
+        );
+    }
+
+    #[test]
+    fn substrings_are_undefined_on_non_text_rules() {
+        let e = alice().with("uidNumber", &["+1000"]);
+        assert_eq!(parse("(uidNumber=1*)").unwrap().eval(&e), None);
+        assert!(parse("(cn=Ali*)").unwrap().matches(&e));
+    }
+
+    #[test]
+    fn write_path_stays_exact_while_filters_match_by_rule() {
+        let e = alice();
+        // `01001` is the same integer as the stored 1001: the rule matches it, the exact check does not.
+        assert!(!e.has_value("uidNumber", "01001"));
+        assert!(e.has_matching_value("uidNumber", "01001"));
+        assert!(parse("(uidNumber=01001)").unwrap().matches(&e));
+        // The write-path guard is `has_value`; `has_matching_value` is what compare and filters use.
+        assert!(!e.has_matching_value("uidNumber", "abc"));
+    }
+
+    #[test]
+    fn unique_member_matches_by_dn_through_filters() {
+        let e = Entry::new("cn=g,dc=x").with("uniqueMember", &["uid=a,dc=x"]);
+        assert!(parse("(uniqueMember=UID=A,DC=X)").unwrap().matches(&e));
+        assert!(!parse("(uniqueMember=uid=b,dc=x)").unwrap().matches(&e));
     }
 }

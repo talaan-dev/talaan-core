@@ -3317,12 +3317,13 @@ fn filters_never_see_password_hashes_now_or_in_the_past() {
                 .unwrap();
             assert!(hits.is_empty(), "{who:?} {f:?}");
         }
-        // Negations can't tell entries apart either: every entry lacks it alike.
+        // Negations can't tell entries apart either. A substring on a binary attribute is
+        // Undefined, so NOT of it matches nothing, for every entry alike.
         let not = Filter::Not(Box::new(sub("userPassword", "{ARGON2}")));
         let n = d
             .search(who, "ou=people,dc=x", Scope::Sub, &not, &[], None)
             .unwrap();
-        assert!(n.iter().any(|e| e.dn == alice) && n.iter().any(|e| e.dn.starts_with("uid=eve")));
+        assert!(n.is_empty(), "{n:?}");
         // compare refuses secrets whatever the options.
         for attr in ["userPassword", "userPassword;x", " USERPASSWORD ;binary"] {
             assert_eq!(

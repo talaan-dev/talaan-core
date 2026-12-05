@@ -18,10 +18,21 @@ All notable changes to this project are documented here. The format follows
   matches `johnny`, and `(cn=*smith )` and `(cn= john*)` match `John Smith`. `uniqueMember` compares its
   `#'bits'B` suffix, which must be on both sides or on neither. Stored values are not changed. Writes, RDN checks,
   group membership and access checks compare as before. Attributes with no ordering rule keep the old `>=` order.
-- `cn=Subschema` advertises the ORDERING and SUBSTR rules of each attribute that has them, `uniqueMember` uses
-  `uniqueMemberMatch`, and the rules this release implements are listed in `matchingRules`.
-- A value that is not valid for its attribute's rule (`(uidNumber=abc)`) makes the filter Undefined, so NOT of it
-  matches nothing. Before, it matched every entry.
+- `cn=Subschema` advertises the ORDERING and SUBSTR rules of each attribute that has them, and the rules this
+  release implements are listed in `matchingRules`. `uniqueMember` now uses the `uniqueMemberMatch` rule and the
+  NameAndOptionalUID syntax (`1.3.6.1.4.1.1466.115.121.1.34`) in place of DN. Clients that read the schema will see
+  the new syntax. The `#'bits'B` semantics are not in RFC 4517 text and are not confirmed against it yet.
+- A value that is not valid for its attribute's rule makes the filter Undefined, so NOT of it matches nothing.
+  That covers `(uidNumber=abc)` and out-of-range dates such as `20261305120000Z`, whether or not the entry holds
+  the attribute. Before, NOT of these matched every entry. A time whose UTC year is outside 0000 to 9999 is kept as
+  written: it matches an identical stored value and never orders.
+- A substring filter on an attribute with no text matching rule (such as `(uidNumber=1*)`) is Undefined. Before, it
+  compared the raw text.
+- The compare operation returns FALSE for an assertion its attribute's rule cannot read, because compare has no
+  Undefined result. Before, it also returned FALSE.
+- Release this together with talaan-store-redb LAYOUT 4, which rebuilds the index keys by rule on first start.
+  Core alone with the old store can drop a match on an indexed attribute: a stored `01000` is not found by
+  `(uidNumber=1000)`. Do not tag or release one without the other.
 
 ### Fixed
 - An extensible match with no rule, such as `(cn:=x)`, is now an equality match with the attribute's own rule, as RFC 4511 says. Before, it matched nothing.

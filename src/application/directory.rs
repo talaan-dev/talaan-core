@@ -2217,6 +2217,9 @@ impl Directory {
         {
             return Err(DirError::InsufficientAccess);
         }
+        // An assertion the rule cannot read is FALSE here, not Undefined: compare has no
+        // Undefined result. Filters still treat it as Undefined. Pinned at the entry level by
+        // write_path_stays_exact_while_filters_match_by_rule (filter.rs).
         Ok(e.has_matching_value(attr, value))
     }
 

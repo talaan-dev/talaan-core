@@ -1306,4 +1306,24 @@ mod tests {
             Some("myAppThing".into())
         );
     }
+
+    #[test]
+    fn advertises_ordering_substr_and_unique_member_syntax() {
+        let e = subschema();
+        let at = e.get("attributeTypes").unwrap();
+        let line = |oid: &str| {
+            at.iter()
+                .find(|s| s.starts_with(&format!("( {oid} ")))
+                .unwrap()
+        };
+        assert!(line("1.3.6.1.1.1.1.0").contains("ORDERING integerOrderingMatch"));
+        assert!(line("2.5.18.1").contains("ORDERING generalizedTimeOrderingMatch"));
+        let unique = line("2.5.4.50");
+        assert!(unique.contains("EQUALITY uniqueMemberMatch"));
+        assert!(
+            unique.contains("SYNTAX 1.3.6.1.4.1.1466.115.121.1.34"),
+            "{unique}"
+        );
+        assert!(line("2.5.4.3").contains("SUBSTR caseIgnoreSubstringsMatch"));
+    }
 }
