@@ -21,7 +21,7 @@ pub enum Filter {
     /// bit of `mask` is set) and 1.2.840.113556.1.4.804 (any bit of `mask` is set).
     Bits {
         attr: String,
-        mask: u64,
+        mask: u32,
         all: bool,
     },
     /// A filter the server cannot evaluate; it matches nothing (RFC 4511 "Undefined").
@@ -59,12 +59,13 @@ impl Filter {
     }
 }
 
-/// An integer as 64 bits; a negative value is two's complement (AD stores flags as signed 32-bit).
-fn int(v: &str) -> Option<u64> {
-    let v = v.trim();
-    v.parse::<u64>()
+/// A 32-bit flag word. AD stores flags as signed 32-bit, so -2 and 4294967294 are the same bits;
+/// anything outside i32::MIN..=u32::MAX is not a flag word.
+fn int(v: &str) -> Option<u32> {
+    let i = v.trim().parse::<i64>().ok()?;
+    u32::try_from(i)
         .ok()
-        .or_else(|| v.parse::<i64>().ok().map(|i| i as u64))
+        .or_else(|| i32::try_from(i).ok().map(|n| n as u32))
 }
 
 fn values<'a>(e: &'a Entry, attr: &str) -> &'a [String] {
@@ -446,6 +447,7 @@ mod tests {
             parse("(cn:=x)").unwrap(),
             Filter::Equal("cn".into(), "x".into())
         );
+        assert!(parse("(userAccountControl:=514)").unwrap().matches(&off));
         // An escaped digit, a mixed-case name, and use inside AND/OR.
         let esc = parse(r"(USERACCOUNTCONTROL:1.2.840.113556.1.4.803:=\32)").unwrap();
         assert!(esc.matches(&off) && !esc.matches(&on));
@@ -457,11 +459,27 @@ mod tests {
         let mut multi = Entry::new("uid=e,dc=x");
         multi.set("userAccountControl", vec!["x".into(), " 514 ".into()]);
         assert!(all.matches(&multi));
+        // Outside 32 bits: not a flag word (a value never matches; a mask is Undefined).
         let mut big = Entry::new("uid=f,dc=x");
         big.set("userAccountControl", vec!["4294967298".into()]);
-        assert!(!enabled.matches(&big));
-        let wide = parse("(userAccountControl:1.2.840.113556.1.4.803:=4294967296)").unwrap();
-        assert!(wide.matches(&big) && !wide.matches(&off));
+        assert!(enabled.matches(&big));
+        assert_eq!(
+            parse("(userAccountControl:1.2.840.113556.1.4.803:=4294967296)").unwrap(),
+            Filter::Undefined
+        );
+        // -2 and 4294967294 are the same 32 bits, as stored value and as mask.
+        let mut unsigned = Entry::new("uid=h,dc=x");
+        unsigned.set("userAccountControl", vec!["4294967294".into()]);
+        let mut minus_one = Entry::new("uid=i,dc=x");
+        minus_one.set("userAccountControl", vec!["-1".into()]);
+        for m in ["-2", "4294967294"] {
+            let f = parse(&format!("(userAccountControl:1.2.840.113556.1.4.803:={m})")).unwrap();
+            assert!(
+                f.matches(&neg) && f.matches(&unsigned) && f.matches(&minus_one),
+                "{m}"
+            );
+            assert!(!f.matches(&off), "{m}");
+        }
         let mut junk = Entry::new("uid=g,dc=x");
         junk.set("userAccountControl", vec!["x".into()]);
         assert!(enabled.matches(&junk));
