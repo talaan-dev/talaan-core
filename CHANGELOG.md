@@ -6,8 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Filters can use the Active Directory bitwise matching rules 1.2.840.113556.1.4.803 (every bit of the value is set) and 1.2.840.113556.1.4.804 (any bit is set) on integer attributes, as `Filter::Bits`. `Filter::extensible` builds a filter from an extensible match, and the string parser uses it. The "enabled users" filter `(!(userAccountControl:1.2.840.113556.1.4.803:=2))` now selects entries whose userAccountControl does not have bit 2 set, including entries with no userAccountControl. Other extensible matches stay Undefined.
+
 ### Fixed
-- A NOT over a filter Talaan cannot evaluate now matches nothing, as RFC 4511 §4.5.1.7 requires. Before, it matched every entry the search could otherwise return. A filter Talaan cannot evaluate is an extensible match (`attr:rule:=value`) or an AND/OR that contains one without being settled by its other parts. AND and OR now use the RFC's three-valued rules: an AND with a false part is false, and an OR with a true part is true. Searches return only entries the caller may read, as before. Clients that used `(!(userAccountControl:1.2.840.113556.1.4.803:=2))` to mean "enabled users" now get no entries: Talaan does not implement that Active Directory rule.
+- A NOT over a filter Talaan cannot evaluate now matches nothing, as RFC 4511 §4.5.1.7 requires. Before, it matched every entry the search could otherwise return. A filter Talaan cannot evaluate is an extensible match (`attr:rule:=value`) or an AND/OR that contains one without being settled by its other parts. AND and OR now use the RFC's three-valued rules: an AND with a false part is false, and an OR with a true part is true. Searches return only entries the caller may read, as before.
 - A search with more matches than its size limit now returns the first entries in DN order (shortest DN first, then by DN), as an unlimited search does. Before, the entries returned were whichever the store yielded first, so paged searches over a capped result could also give different entries from one page to the next. Entries under a referral no longer use up the limit: they are left out before the cap is applied, so a capped search returns the full number of local entries when there are more of them.
 
 ## [0.4.21] - 2026-12-05

@@ -17,8 +17,43 @@ pub enum Filter {
     },
     GreaterOrEqual(String, String),
     LessOrEqual(String, String),
+    /// Active Directory bitwise rules on an integer attribute: 1.2.840.113556.1.4.803 (`all`: every
+    /// bit of `mask` is set) and 1.2.840.113556.1.4.804 (any bit of `mask` is set).
+    Bits {
+        attr: String,
+        mask: u64,
+        all: bool,
+    },
     /// A filter the server cannot evaluate; it matches nothing (RFC 4511 "Undefined").
     Undefined,
+}
+
+const BIT_AND: &str = "1.2.840.113556.1.4.803";
+const BIT_OR: &str = "1.2.840.113556.1.4.804";
+
+impl Filter {
+    /// An extensible match (RFC 4511 §4.5.1.7.7). Only the AD bitwise rules are evaluated; every
+    /// other form is Undefined, as is a mask that is not an integer.
+    pub fn extensible(
+        attr: Option<&str>,
+        rule: Option<&str>,
+        value: &str,
+        dn_attributes: bool,
+    ) -> Filter {
+        let all = match rule {
+            Some(BIT_AND) => true,
+            Some(BIT_OR) => false,
+            _ => return Filter::Undefined,
+        };
+        match (attr, value.trim().parse::<u64>(), dn_attributes) {
+            (Some(a), Ok(mask), false) if !a.is_empty() => Filter::Bits {
+                attr: a.to_string(),
+                mask,
+                all,
+            },
+            _ => Filter::Undefined,
+        }
+    }
 }
 
 fn values<'a>(e: &'a Entry, attr: &str) -> &'a [String] {
@@ -68,7 +103,9 @@ impl Filter {
             | Filter::Present(a)
             | Filter::GreaterOrEqual(a, _)
             | Filter::LessOrEqual(a, _) => a.eq_ignore_ascii_case(attr),
-            Filter::Substring { attr: a, .. } => a.eq_ignore_ascii_case(attr),
+            Filter::Substring { attr: a, .. } | Filter::Bits { attr: a, .. } => {
+                a.eq_ignore_ascii_case(attr)
+            }
             Filter::Undefined => false,
         }
     }
@@ -118,7 +155,22 @@ impl Filter {
                 .any(|v| substring_match(v, initial, any, last)),
             Filter::GreaterOrEqual(a, v) => values(e, a).iter().any(|x| order(x, v).is_ge()),
             Filter::LessOrEqual(a, v) => values(e, a).iter().any(|x| order(x, v).is_le()),
-            Filter::Undefined => false,
+            // A value that is not an integer does not match; negative AD values are 32-bit signed.
+            Filter::Bits { attr, mask, all } => values(e, attr).iter().any(|v| {
+                let n = v
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .or_else(|| v.trim().parse::<i32>().ok().map(|i| i as u32 as u64));
+                n.is_some_and(|n| {
+                    if *all {
+                        n & mask == *mask
+                    } else {
+                        n & mask != 0
+                    }
+                })
+            }),
+            Filter::Undefined => unreachable!("handled in eval"),
         }
     }
 }
@@ -213,9 +265,17 @@ impl Parser<'_> {
             self.i += 1;
         }
         let raw = &self.b[vstart..self.i];
-        // Extensible match (attr:rule:=value) is not evaluated.
+        // Extensible match: attr ends with ':' (the ':' before '='), e.g. `uac:1.2.840.113556.1.4.803:`.
         if attr.contains(':') {
-            return Ok(Filter::Undefined);
+            let parts: Vec<&str> = attr.trim_end_matches(':').split(':').collect();
+            let dn = parts.iter().skip(1).any(|p| p.eq_ignore_ascii_case("dn"));
+            let rule = parts
+                .iter()
+                .skip(1)
+                .find(|p| !p.eq_ignore_ascii_case("dn"))
+                .copied();
+            let a = Some(parts[0]).filter(|a| !a.is_empty());
+            return Ok(Filter::extensible(a, rule, &unescape(raw)?, dn));
         }
         let pieces: Vec<String> = raw
             .split(|c| *c == b'*')
@@ -314,6 +374,7 @@ mod tests {
         assert!(!not(Filter::And(vec![t(), u()])).matches(&e));
         // AND with a FALSE operand is FALSE whatever else it holds, so its NOT is TRUE.
         assert!(not(Filter::And(vec![f(), u()])).matches(&e));
+        assert!(not(Filter::And(vec![u(), f()])).matches(&e));
         // OR with a TRUE operand is TRUE; with only FALSE and Undefined it is Undefined.
         assert!(Filter::Or(vec![u(), t()]).matches(&e));
         assert!(!Filter::Or(vec![u(), f()]).matches(&e));
@@ -322,12 +383,39 @@ mod tests {
         assert!(Filter::And(vec![]).matches(&e));
         assert!(!Filter::Or(vec![]).matches(&e));
         assert!(not(Filter::Or(vec![])).matches(&e));
-        // The AD "enabled users" filter uses an extensible rule Talaan does not know: it now matches nothing.
-        assert!(
-            !parse("(!(userAccountControl:1.2.840.113556.1.4.803:=2))")
-                .unwrap()
-                .matches(&e)
-        );
+        // NOT of an extensible rule Talaan does not know is Undefined: it matches nothing.
+        assert!(!parse("(!(cn:1.2.3.4:=x))").unwrap().matches(&e));
+    }
+
+    #[test]
+    fn ad_bitwise_rules() {
+        let mut on = Entry::new("uid=a,dc=x");
+        on.set("userAccountControl", vec!["512".into()]);
+        let mut off = Entry::new("uid=b,dc=x");
+        off.set("userAccountControl", vec!["514".into()]);
+        let none = Entry::new("uid=c,dc=x");
+        let mut neg = Entry::new("uid=d,dc=x");
+        neg.set("userAccountControl", vec!["-2".into()]);
+        let enabled = parse("(!(userAccountControl:1.2.840.113556.1.4.803:=2))").unwrap();
+        assert!(enabled.matches(&on));
+        assert!(!enabled.matches(&off));
+        // Absent attribute: the bit test is FALSE, so "enabled" is TRUE (RFC 4511 §4.5.1.7.7).
+        assert!(enabled.matches(&none));
+        assert!(!enabled.matches(&neg));
+        let any = parse("(userAccountControl:1.2.840.113556.1.4.804:=6)").unwrap();
+        assert!(any.matches(&off) && !any.matches(&on));
+        let all = parse("(userAccountControl:1.2.840.113556.1.4.803:=514)").unwrap();
+        assert!(all.matches(&off) && !all.matches(&on));
+        // Not an integer, :dn:, no attribute, or an unknown rule: Undefined.
+        for f in [
+            "(userAccountControl:1.2.840.113556.1.4.803:=x)",
+            "(userAccountControl:dn:1.2.840.113556.1.4.803:=2)",
+            "(:1.2.840.113556.1.4.803:=2)",
+            "(cn:caseExactMatch:=x)",
+        ] {
+            assert_eq!(parse(f).unwrap(), Filter::Undefined, "{f}");
+        }
+        assert!(enabled.mentions("useraccountcontrol"));
     }
 
     #[test]
