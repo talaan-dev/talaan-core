@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.22] - 2026-12-05
+
+This release reaches Talaan 0.7.x installs built without its Cargo.lock (`cargo install talaan` without `--locked`), which take the newest talaan-core 0.4.x. It is published together with talaan-ldap 0.5.1, which sends LDAP extensible matches to the new rules.
+
 ### Added
 - Filters can use the Active Directory bitwise matching rules 1.2.840.113556.1.4.803 (every bit of the value is set) and 1.2.840.113556.1.4.804 (any bit is set) on integer attributes, as `Filter::Bits`. `Filter::extensible` builds a filter from an extensible match, and the string parser uses it. The "enabled users" filter `(!(userAccountControl:1.2.840.113556.1.4.803:=2))` now selects entries whose userAccountControl does not have bit 2 set, including entries with no userAccountControl. Values are 32-bit flag words, as AD stores them: -2 and 4294967294 are the same bits, and a value outside the 32-bit range never matches. Other extensible matches, and malformed ones, stay Undefined.
 
