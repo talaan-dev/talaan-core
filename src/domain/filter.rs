@@ -40,13 +40,16 @@ impl Filter {
         value: &str,
         dn_attributes: bool,
     ) -> Filter {
-        let all = match rule {
-            Some(BIT_AND) => true,
-            Some(BIT_OR) => false,
+        let attr = attr.filter(|a| !a.is_empty());
+        let all = match (attr, rule, dn_attributes) {
+            // No rule: the attribute's equality rule (RFC 4511 §4.5.1.7.7), e.g. `(cn:=x)`.
+            (Some(a), None, false) => return Filter::Equal(a.to_string(), value.to_string()),
+            (Some(_), Some(BIT_AND), false) => true,
+            (Some(_), Some(BIT_OR), false) => false,
             _ => return Filter::Undefined,
         };
-        match (attr, value.trim().parse::<u64>(), dn_attributes) {
-            (Some(a), Ok(mask), false) if !a.is_empty() => Filter::Bits {
+        match (attr, int(value)) {
+            (Some(a), Some(mask)) => Filter::Bits {
                 attr: a.to_string(),
                 mask,
                 all,
@@ -54,6 +57,14 @@ impl Filter {
             _ => Filter::Undefined,
         }
     }
+}
+
+/// An integer as 64 bits; a negative value is two's complement (AD stores flags as signed 32-bit).
+fn int(v: &str) -> Option<u64> {
+    let v = v.trim();
+    v.parse::<u64>()
+        .ok()
+        .or_else(|| v.parse::<i64>().ok().map(|i| i as u64))
 }
 
 fn values<'a>(e: &'a Entry, attr: &str) -> &'a [String] {
@@ -157,12 +168,7 @@ impl Filter {
             Filter::LessOrEqual(a, v) => values(e, a).iter().any(|x| order(x, v).is_le()),
             // A value that is not an integer does not match; negative AD values are 32-bit signed.
             Filter::Bits { attr, mask, all } => values(e, attr).iter().any(|v| {
-                let n = v
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-                    .or_else(|| v.trim().parse::<i32>().ok().map(|i| i as u32 as u64));
-                n.is_some_and(|n| {
+                int(v).is_some_and(|n| {
                     if *all {
                         n & mask == *mask
                     } else {
@@ -170,7 +176,7 @@ impl Filter {
                     }
                 })
             }),
-            Filter::Undefined => unreachable!("handled in eval"),
+            Filter::Undefined => false, // eval returns None first; kept total so no arm panics
         }
     }
 }
@@ -266,16 +272,28 @@ impl Parser<'_> {
         }
         let raw = &self.b[vstart..self.i];
         // Extensible match: attr ends with ':' (the ':' before '='), e.g. `uac:1.2.840.113556.1.4.803:`.
+        // RFC 4515: [attr] [":dn"] [":" rule] ":=" value. Any other shape is Undefined.
         if attr.contains(':') {
-            let parts: Vec<&str> = attr.trim_end_matches(':').split(':').collect();
-            let dn = parts.iter().skip(1).any(|p| p.eq_ignore_ascii_case("dn"));
-            let rule = parts
-                .iter()
-                .skip(1)
-                .find(|p| !p.eq_ignore_ascii_case("dn"))
-                .copied();
-            let a = Some(parts[0]).filter(|a| !a.is_empty());
-            return Ok(Filter::extensible(a, rule, &unescape(raw)?, dn));
+            let Some(body) = attr.strip_suffix(':').filter(|_| op == b'=') else {
+                return Ok(Filter::Undefined);
+            };
+            let mut parts = body.split(':');
+            let a = parts.next().unwrap_or("");
+            let mut rest: Vec<&str> = parts.collect();
+            let dn = rest.first().is_some_and(|p| p.eq_ignore_ascii_case("dn"));
+            if dn {
+                rest.remove(0);
+            }
+            let ok = |p: &str| !p.is_empty() && !p.contains(char::is_whitespace);
+            if rest.len() > 1 || !rest.iter().all(|p| ok(p)) || (!a.is_empty() && !ok(a)) {
+                return Ok(Filter::Undefined);
+            }
+            return Ok(Filter::extensible(
+                Some(a),
+                rest.first().copied(),
+                &unescape(raw)?,
+                dn,
+            ));
         }
         let pieces: Vec<String> = raw
             .split(|c| *c == b'*')
@@ -406,15 +424,54 @@ mod tests {
         assert!(any.matches(&off) && !any.matches(&on));
         let all = parse("(userAccountControl:1.2.840.113556.1.4.803:=514)").unwrap();
         assert!(all.matches(&off) && !all.matches(&on));
-        // Not an integer, :dn:, no attribute, or an unknown rule: Undefined.
+        // Not an integer, :dn:, no attribute, an unknown rule, two rules, a space, or another
+        // operator than ':=': Undefined.
         for f in [
             "(userAccountControl:1.2.840.113556.1.4.803:=x)",
+            "(userAccountControl:1.2.840.113556.1.4.803:=)",
             "(userAccountControl:dn:1.2.840.113556.1.4.803:=2)",
+            "(userAccountControl:dn:=2)",
             "(:1.2.840.113556.1.4.803:=2)",
             "(cn:caseExactMatch:=x)",
+            "(uac:1.2.840.113556.1.4.803:1.2.840.113556.1.4.804:=2)",
+            "(uac :1.2.840.113556.1.4.803:=2)",
+            "(uac:1.2.840.113556.1.4.803:>=2)",
+            "(uac:1.2.840.113556.1.4.803:~=2)",
+            "(uac:1.2.840.113556.1.4.803=2)",
         ] {
             assert_eq!(parse(f).unwrap(), Filter::Undefined, "{f}");
         }
+        // No rule: equality with the attribute's own rule.
+        assert_eq!(
+            parse("(cn:=x)").unwrap(),
+            Filter::Equal("cn".into(), "x".into())
+        );
+        // An escaped digit, a mixed-case name, and use inside AND/OR.
+        let esc = parse(r"(USERACCOUNTCONTROL:1.2.840.113556.1.4.803:=\32)").unwrap();
+        assert!(esc.matches(&off) && !esc.matches(&on));
+        let both =
+            parse("(&(userAccountControl=*)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))")
+                .unwrap();
+        assert!(both.matches(&on) && !both.matches(&off) && !both.matches(&none));
+        // Multi-valued, spaces, values above 32 bits, and a value that is not an integer.
+        let mut multi = Entry::new("uid=e,dc=x");
+        multi.set("userAccountControl", vec!["x".into(), " 514 ".into()]);
+        assert!(all.matches(&multi));
+        let mut big = Entry::new("uid=f,dc=x");
+        big.set("userAccountControl", vec!["4294967298".into()]);
+        assert!(!enabled.matches(&big));
+        let wide = parse("(userAccountControl:1.2.840.113556.1.4.803:=4294967296)").unwrap();
+        assert!(wide.matches(&big) && !wide.matches(&off));
+        let mut junk = Entry::new("uid=g,dc=x");
+        junk.set("userAccountControl", vec!["x".into()]);
+        assert!(enabled.matches(&junk));
+        // Zero mask: every integer has all of no bits, and none of them.
+        let zero_all = parse("(userAccountControl:1.2.840.113556.1.4.803:=0)").unwrap();
+        let zero_any = parse("(userAccountControl:1.2.840.113556.1.4.804:=0)").unwrap();
+        assert!(zero_all.matches(&on) && !zero_any.matches(&on));
+        // A negative mask is two's complement, as a stored negative value is.
+        let neg_mask = parse("(userAccountControl:1.2.840.113556.1.4.803:=-2)").unwrap();
+        assert!(neg_mask.matches(&neg) && !neg_mask.matches(&off));
         assert!(enabled.mentions("useraccountcontrol"));
     }
 
