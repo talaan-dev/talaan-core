@@ -1923,13 +1923,9 @@ impl Directory {
         };
         // Stop collecting one past the limit: the limit bounds the work, not only the answer.
         let cap = (bounded && max > 0).then_some(max + 1);
-        let (mut entries, late) =
-            self.search_inner(who, base, scope, filter, attrs, as_of, deadline, cap)?;
-        if !referred.is_empty() {
-            entries.retain(|e| {
-                dn::normalize(&e.dn).is_ok_and(|d| !referred.iter().any(|r| dn::is_within(&d, r)))
-            });
-        }
+        let (mut entries, late) = self.search_inner(
+            who, base, scope, filter, attrs, as_of, deadline, cap, &referred,
+        )?;
         let mut end = if late {
             SearchEnd::TimeLimit
         } else {
@@ -1955,6 +1951,7 @@ impl Directory {
         as_of: Option<AsOf>,
         deadline: Option<std::time::Instant>,
         cap: Option<usize>,
+        referred: &[String],
     ) -> Result<(Vec<Entry>, bool), DirError> {
         let base = dn::normalize(base)?;
         if base.is_empty() && scope == Scope::Base {
@@ -2043,7 +2040,9 @@ impl Directory {
                     return None;
                 }
                 let d = dn::normalize(&e.dn).ok()?;
-                if !dn::in_scope(&d, &base, scope) {
+                // Under a referral: returned as a continuation, so it must not count toward the cap.
+                if !dn::in_scope(&d, &base, scope) || referred.iter().any(|r| dn::is_within(&d, r))
+                {
                     return None;
                 }
                 // Filters see only what the requester may read, so they cannot probe hidden values:

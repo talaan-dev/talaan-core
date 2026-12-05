@@ -2252,6 +2252,85 @@ fn a_capped_search_returns_the_first_entries_in_dn_order() {
 }
 
 #[test]
+fn a_capped_search_skips_referred_entries_before_the_cap() {
+    // The referred DNs sort first, so they fall inside the first max+1 entries. They must not
+    // use up the cap: the search still returns the first 2 local entries and "size limit".
+    let limits = SearchLimits {
+        max_entries: 2,
+        max_paged_entries: 2,
+        time_limit_ms: 0,
+        exempt: vec![],
+    };
+    let (_, d) = dir_with(|d| d.with_search_limits(limits));
+    let a = admin();
+    d.add(&a, person("u0")).unwrap();
+    let group = |dn: &str| {
+        Entry::new(dn)
+            .with("objectClass", &["groupOfNames"])
+            .with("member", &["uid=u0,ou=people,dc=x"])
+            .with("description", &["capped"])
+    };
+    // The branch starts as a plain container and becomes a referral after its children exist,
+    // since adds below a referral are refused.
+    d.add(
+        &a,
+        Entry::new("ou=branch,dc=x")
+            .with("objectClass", &["organizationalUnit"])
+            .with("ou", &["branch"]),
+    )
+    .unwrap();
+    for dn in ["cn=a,ou=branch,dc=x", "cn=b,ou=branch,dc=x"] {
+        d.add(&a, group(dn)).unwrap();
+    }
+    for i in 1..=3 {
+        d.add(
+            &a,
+            group(&format!("cn=aaaaaaaaaaaaaaaaaaaa{i},ou=groups,dc=x")),
+        )
+        .unwrap();
+    }
+    d.modify(
+        &a,
+        "ou=branch,dc=x",
+        &[
+            Modification::Replace(
+                "objectClass".into(),
+                vec!["referral".into(), "extensibleObject".into()],
+            ),
+            Modification::Replace(
+                "ref".into(),
+                vec!["ldap://branch.example.org/ou=branch,dc=x".into()],
+            ),
+        ],
+    )
+    .unwrap();
+    let u = d
+        .bind(&Client::default(), "uid=u0,ou=people,dc=x", "u0-password")
+        .unwrap();
+    let marked = Filter::Equal("description".into(), "capped".into());
+    for paged in [false, true] {
+        let (got, refs, end) = d
+            .search_bounded(&u, "dc=x", Scope::Sub, &marked, &[], None, false, paged)
+            .unwrap();
+        let dns: Vec<&str> = got.iter().map(|e| e.dn.as_str()).collect();
+        assert_eq!(
+            dns,
+            [
+                "cn=aaaaaaaaaaaaaaaaaaaa1,ou=groups,dc=x",
+                "cn=aaaaaaaaaaaaaaaaaaaa2,ou=groups,dc=x"
+            ],
+            "paged={paged}"
+        );
+        assert_eq!(end, SearchEnd::SizeLimit, "paged={paged}");
+        assert_eq!(
+            refs,
+            vec!["ldap://branch.example.org/ou=branch,dc=x".to_string()],
+            "paged={paged}"
+        );
+    }
+}
+
+#[test]
 fn a_search_that_runs_too_long_returns_what_it_found() {
     let limits = SearchLimits {
         time_limit_ms: 1,
