@@ -2205,6 +2205,53 @@ fn searches_by_users_are_bounded_and_the_admin_and_exempt_are_not() {
 }
 
 #[test]
+fn a_capped_search_returns_the_first_entries_in_dn_order() {
+    // The store yields DNs in lexicographic order; results sort by DN length, then DN. The
+    // long CNs come first in the store and last in the sort, so a cap taken in store order
+    // would return them instead of z1 and z2.
+    let limits = SearchLimits {
+        max_entries: 2,
+        max_paged_entries: 2,
+        time_limit_ms: 0,
+        exempt: vec![],
+    };
+    let (_, d) = dir_with(|d| d.with_search_limits(limits));
+    let a = admin();
+    d.add(&a, person("u0")).unwrap();
+    let group = |cn: &str| {
+        Entry::new(format!("cn={cn},ou=groups,dc=x"))
+            .with("objectClass", &["groupOfNames"])
+            .with("member", &["uid=u0,ou=people,dc=x"])
+            .with("description", &["capped"])
+    };
+    for cn in [
+        "aaaaaaaaaaaaaaaaaaaa1",
+        "aaaaaaaaaaaaaaaaaaaa2",
+        "aaaaaaaaaaaaaaaaaaaa3",
+        "z1",
+        "z2",
+    ] {
+        d.add(&a, group(cn)).unwrap();
+    }
+    let u = d
+        .bind(&Client::default(), "uid=u0,ou=people,dc=x", "u0-password")
+        .unwrap();
+    let marked = Filter::Equal("description".into(), "capped".into());
+    for paged in [false, true] {
+        let (got, _, end) = d
+            .search_bounded(&u, "dc=x", Scope::Sub, &marked, &[], None, false, paged)
+            .unwrap();
+        let dns: Vec<&str> = got.iter().map(|e| e.dn.as_str()).collect();
+        assert_eq!(
+            dns,
+            ["cn=z1,ou=groups,dc=x", "cn=z2,ou=groups,dc=x"],
+            "paged={paged}"
+        );
+        assert_eq!(end, SearchEnd::SizeLimit, "paged={paged}");
+    }
+}
+
+#[test]
 fn a_search_that_runs_too_long_returns_what_it_found() {
     let limits = SearchLimits {
         time_limit_ms: 1,

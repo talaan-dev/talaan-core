@@ -1982,7 +1982,9 @@ impl Directory {
             Some(a) => Some(self.resolve(a)?),
             None => None,
         };
-        let candidates = match at_seq {
+        // Sorted before the cap is applied, so a capped search keeps the first N by this order
+        // (the order results are returned in), not the first N the store happens to yield.
+        let mut candidates = match at_seq {
             Some(seq) => {
                 if !base.is_empty()
                     && self
@@ -2006,6 +2008,7 @@ impl Directory {
                 self.store.candidates(&base, scope, filter)?
             }
         };
+        candidates.sort_by(|a, b| a.dn.len().cmp(&b.dn.len()).then_with(|| a.dn.cmp(&b.dn)));
         let want = |name: &str| {
             filter.mentions(name)
                 || attrs
@@ -2025,7 +2028,7 @@ impl Directory {
         let mut late = false;
         let mut full = false;
         let mut kept = 0usize;
-        let mut out: Vec<Entry> = candidates
+        let out: Vec<Entry> = candidates
             .into_iter()
             .enumerate()
             .filter_map(|(i, e)| {
@@ -2082,7 +2085,6 @@ impl Directory {
                 hit
             })
             .collect();
-        out.sort_by(|a, b| a.dn.len().cmp(&b.dn.len()).then_with(|| a.dn.cmp(&b.dn)));
         Ok((out, late))
     }
     /// Fill the computed `memberOf`: every group whose `member` or `uniqueMember` is `norm`
