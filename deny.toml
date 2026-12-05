@@ -7,7 +7,6 @@ version = 2
 # An exception needs a reason and a plan, e.g.
 #   { id = "RUSTSEC-0000-0000", reason = "unmaintained, no fix; replaced in 0.x (issue #n)" },
 ignore = [
-  # humantime: unmaintained (no known vulnerability). Used twice in src/application/directory.rs
-  # (RFC 3339 parse/format); to be replaced in the next talaan-core minor (Franco). Remove this line then.
-  { id = "RUSTSEC-2026-0542", reason = "unmaintained, not vulnerable; replacement planned in talaan-core 0.5" },
+  # humantime: unmaintained, not vulnerable.
+  { id = "RUSTSEC-2026-0542", reason = "unmaintained, not vulnerable; direct dependency of talaan-core; goes away with talaan-core 0.6.0 (jiff, Kyle LOW-21)" },
 ]
