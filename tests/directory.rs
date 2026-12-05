@@ -4261,3 +4261,47 @@ fn replicated_and_restored_events_lose_values_under_protected_oids() {
             .is_ok()
     );
 }
+
+#[test]
+fn compare_follows_the_matching_rule() {
+    let (_, d) = dir_with(|d| d);
+    d.add(&admin(), person("kim")).unwrap();
+    d.add(
+        &admin(),
+        Entry::new("uid=num,ou=people,dc=x")
+            .with("objectClass", &["inetOrgPerson"])
+            .with("cn", &["num"])
+            .with("sn", &["num"])
+            .with("uidNumber", &["1001"]),
+    )
+    .unwrap();
+    let kim = "uid=kim,ou=people,dc=x";
+    let num = "uid=num,ou=people,dc=x";
+    // Text folds case and insignificant spaces; integers compare by value.
+    assert_eq!(d.compare(&admin(), kim, "cn", "KIM"), Ok(true));
+    assert_eq!(d.compare(&admin(), kim, "cn", " kim "), Ok(true));
+    assert_eq!(d.compare(&admin(), num, "uidNumber", "01001"), Ok(true));
+    assert_eq!(d.compare(&admin(), num, "uidNumber", "1002"), Ok(false));
+    // An assertion the rule cannot read is FALSE: compare has no Undefined result (see
+    // directory.rs compare).
+    assert_eq!(d.compare(&admin(), num, "uidNumber", "abc"), Ok(false));
+    // A missing attribute is FALSE, not an error.
+    assert_eq!(d.compare(&admin(), kim, "uidNumber", "1001"), Ok(false));
+    // DN values compare as normalised DNs.
+    d.add(
+        &admin(),
+        Entry::new("cn=admins,ou=groups,dc=x")
+            .with("objectClass", &["groupOfNames"])
+            .with("member", &["uid=kim,ou=people,dc=x"]),
+    )
+    .unwrap();
+    assert_eq!(
+        d.compare(
+            &admin(),
+            "cn=admins,ou=groups,dc=x",
+            "member",
+            "UID=KIM,OU=PEOPLE,DC=X"
+        ),
+        Ok(true)
+    );
+}

@@ -401,7 +401,6 @@ fn unique_member_key(raw: &str) -> Option<String> {
     dn_key(raw)
 }
 
-/// The DN canonical form, for matching only (design 2.2.3). Attribute names are lower-cased,
 /// Trims the spaces around an RDN value, but not a space that is escaped (`a\ ` keeps its space).
 fn trim_value(v: &str) -> &str {
     let v = v.trim_start_matches(' ');
@@ -420,6 +419,7 @@ fn trim_value(v: &str) -> &str {
     &v[..end]
 }
 
+/// The DN canonical form, for matching only (design 2.2.3). Attribute names are lower-cased,
 /// RDN values are unescaped and folded by their attribute's rule, multi-valued RDNs are sorted,
 /// and the result is escaped again. Accepts every string `dn::normalize` accepts.
 pub fn dn_key(raw: &str) -> Option<String> {

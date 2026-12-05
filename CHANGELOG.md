@@ -28,6 +28,8 @@ All notable changes to this project are documented here. The format follows
   written: it matches an identical stored value and never orders.
 - A substring filter on an attribute with no text matching rule (such as `(uidNumber=1*)`) is Undefined. Before, it
   compared the raw text.
+  This includes the DN attributes: substring filters on `member`, `uniqueMember` and `memberOf` are Undefined,
+  so NOT of them matches nothing. Before, they compared the raw text.
 - The compare operation returns FALSE for an assertion its attribute's rule cannot read, because compare has no
   Undefined result. Before, it also returned FALSE.
 - Release this together with talaan-store-redb LAYOUT 4, which rebuilds the index keys by rule on first start.
