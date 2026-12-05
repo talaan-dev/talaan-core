@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- A search with more matches than its size limit now returns the first entries in DN order (shortest DN first, then by DN), as an unlimited search does. Before, the entries returned were whichever the store yielded first, so paged searches over a capped result could also give different entries from one page to the next. Entries under a referral no longer use up the limit: they are left out before the cap is applied, so a capped search returns the full number of local entries when there are more of them.
+
 ## [0.4.21] - 2026-12-05
 
 This release also reaches Talaan 0.6.x installs built without its Cargo.lock (`cargo install talaan` without `--locked`), which take the newest talaan-core 0.4.x: the fail-closed check below applies there too.
