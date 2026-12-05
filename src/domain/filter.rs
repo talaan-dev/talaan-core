@@ -17,8 +17,55 @@ pub enum Filter {
     },
     GreaterOrEqual(String, String),
     LessOrEqual(String, String),
+    /// Active Directory bitwise rules on an integer attribute: 1.2.840.113556.1.4.803 (`all`: every
+    /// bit of `mask` is set) and 1.2.840.113556.1.4.804 (any bit of `mask` is set).
+    Bits {
+        attr: String,
+        mask: u32,
+        all: bool,
+    },
     /// A filter the server cannot evaluate; it matches nothing (RFC 4511 "Undefined").
     Undefined,
+}
+
+const BIT_AND: &str = "1.2.840.113556.1.4.803";
+const BIT_OR: &str = "1.2.840.113556.1.4.804";
+
+impl Filter {
+    /// An extensible match (RFC 4511 §4.5.1.7.7). Only the AD bitwise rules are evaluated; every
+    /// other form is Undefined, as is a mask that is not an integer.
+    pub fn extensible(
+        attr: Option<&str>,
+        rule: Option<&str>,
+        value: &str,
+        dn_attributes: bool,
+    ) -> Filter {
+        let attr = attr.filter(|a| !a.is_empty());
+        let all = match (attr, rule, dn_attributes) {
+            // No rule: the attribute's equality rule (RFC 4511 §4.5.1.7.7), e.g. `(cn:=x)`.
+            (Some(a), None, false) => return Filter::Equal(a.to_string(), value.to_string()),
+            (Some(_), Some(BIT_AND), false) => true,
+            (Some(_), Some(BIT_OR), false) => false,
+            _ => return Filter::Undefined,
+        };
+        match (attr, int(value)) {
+            (Some(a), Some(mask)) => Filter::Bits {
+                attr: a.to_string(),
+                mask,
+                all,
+            },
+            _ => Filter::Undefined,
+        }
+    }
+}
+
+/// A 32-bit flag word. AD stores flags as signed 32-bit, so -2 and 4294967294 are the same bits;
+/// anything outside i32::MIN..=u32::MAX is not a flag word.
+fn int(v: &str) -> Option<u32> {
+    let i = v.trim().parse::<i64>().ok()?;
+    u32::try_from(i)
+        .ok()
+        .or_else(|| i32::try_from(i).ok().map(|n| n as u32))
 }
 
 fn values<'a>(e: &'a Entry, attr: &str) -> &'a [String] {
@@ -68,16 +115,45 @@ impl Filter {
             | Filter::Present(a)
             | Filter::GreaterOrEqual(a, _)
             | Filter::LessOrEqual(a, _) => a.eq_ignore_ascii_case(attr),
-            Filter::Substring { attr: a, .. } => a.eq_ignore_ascii_case(attr),
+            Filter::Substring { attr: a, .. } | Filter::Bits { attr: a, .. } => {
+                a.eq_ignore_ascii_case(attr)
+            }
             Filter::Undefined => false,
         }
     }
 
+    /// True only when the filter evaluates to TRUE; FALSE and Undefined both mean no match.
     pub fn matches(&self, e: &Entry) -> bool {
+        self.eval(e) == Some(true)
+    }
+
+    /// RFC 4511 §4.5.1.7 three-valued result: `None` is Undefined.
+    fn eval(&self, e: &Entry) -> Option<bool> {
         match self {
-            Filter::And(fs) => fs.iter().all(|f| f.matches(e)),
-            Filter::Or(fs) => fs.iter().any(|f| f.matches(e)),
-            Filter::Not(f) => !f.matches(e),
+            // AND: FALSE if any is FALSE, else Undefined if any is Undefined, else TRUE. OR is the dual.
+            Filter::And(fs) => fs
+                .iter()
+                .try_fold(Some(true), |acc, f| match f.eval(e) {
+                    Some(false) => Err(()),
+                    r => Ok(acc.and(r)),
+                })
+                .unwrap_or(Some(false)),
+            Filter::Or(fs) => fs
+                .iter()
+                .try_fold(Some(false), |acc, f| match f.eval(e) {
+                    Some(true) => Err(()),
+                    r => Ok(acc.and(r)),
+                })
+                .unwrap_or(Some(true)),
+            Filter::Not(f) => f.eval(e).map(|b| !b),
+            Filter::Undefined => None,
+            _ => Some(self.leaf(e)),
+        }
+    }
+
+    fn leaf(&self, e: &Entry) -> bool {
+        match self {
+            Filter::And(_) | Filter::Or(_) | Filter::Not(_) => unreachable!("handled in eval"),
             // Every entry has an objectClass; clients use (objectClass=*) to mean "all".
             Filter::Present(a) => a.eq_ignore_ascii_case("objectclass") || e.get(a).is_some(),
             Filter::Equal(a, v) => e.has_value(a, v),
@@ -91,7 +167,17 @@ impl Filter {
                 .any(|v| substring_match(v, initial, any, last)),
             Filter::GreaterOrEqual(a, v) => values(e, a).iter().any(|x| order(x, v).is_ge()),
             Filter::LessOrEqual(a, v) => values(e, a).iter().any(|x| order(x, v).is_le()),
-            Filter::Undefined => false,
+            // A value that is not an integer does not match; negative AD values are 32-bit signed.
+            Filter::Bits { attr, mask, all } => values(e, attr).iter().any(|v| {
+                int(v).is_some_and(|n| {
+                    if *all {
+                        n & mask == *mask
+                    } else {
+                        n & mask != 0
+                    }
+                })
+            }),
+            Filter::Undefined => false, // eval returns None first; kept total so no arm panics
         }
     }
 }
@@ -186,9 +272,29 @@ impl Parser<'_> {
             self.i += 1;
         }
         let raw = &self.b[vstart..self.i];
-        // Extensible match (attr:rule:=value) is not evaluated.
+        // Extensible match: attr ends with ':' (the ':' before '='), e.g. `uac:1.2.840.113556.1.4.803:`.
+        // RFC 4515: [attr] [":dn"] [":" rule] ":=" value. Any other shape is Undefined.
         if attr.contains(':') {
-            return Ok(Filter::Undefined);
+            let Some(body) = attr.strip_suffix(':').filter(|_| op == b'=') else {
+                return Ok(Filter::Undefined);
+            };
+            let mut parts = body.split(':');
+            let a = parts.next().unwrap_or("");
+            let mut rest: Vec<&str> = parts.collect();
+            let dn = rest.first().is_some_and(|p| p.eq_ignore_ascii_case("dn"));
+            if dn {
+                rest.remove(0);
+            }
+            let ok = |p: &str| !p.is_empty() && !p.contains(char::is_whitespace);
+            if rest.len() > 1 || !rest.iter().all(|p| ok(p)) || (!a.is_empty() && !ok(a)) {
+                return Ok(Filter::Undefined);
+            }
+            return Ok(Filter::extensible(
+                Some(a),
+                rest.first().copied(),
+                &unescape(raw)?,
+                dn,
+            ));
         }
         let pieces: Vec<String> = raw
             .split(|c| *c == b'*')
@@ -270,6 +376,121 @@ mod tests {
         ]);
         assert!(and.matches(&e));
         assert!(!Filter::Undefined.matches(&e));
+    }
+
+    #[test]
+    fn undefined_is_three_valued() {
+        let mut e = Entry::new("uid=alice,ou=people,dc=example,dc=org");
+        e.set("uid", vec!["alice".into()]);
+        let u = || Filter::Undefined;
+        let t = || Filter::Equal("uid".into(), "alice".into());
+        let f = || Filter::Equal("uid".into(), "bob".into());
+        let not = |x: Filter| Filter::Not(Box::new(x));
+        // NOT of Undefined is Undefined, so it matches nothing (it matched everything before).
+        assert!(!not(u()).matches(&e));
+        assert!(!not(not(u())).matches(&e));
+        assert!(!Filter::And(vec![t(), u()]).matches(&e));
+        assert!(!not(Filter::And(vec![t(), u()])).matches(&e));
+        // AND with a FALSE operand is FALSE whatever else it holds, so its NOT is TRUE.
+        assert!(not(Filter::And(vec![f(), u()])).matches(&e));
+        assert!(not(Filter::And(vec![u(), f()])).matches(&e));
+        // OR with a TRUE operand is TRUE; with only FALSE and Undefined it is Undefined.
+        assert!(Filter::Or(vec![u(), t()]).matches(&e));
+        assert!(!Filter::Or(vec![u(), f()]).matches(&e));
+        assert!(!not(Filter::Or(vec![u(), f()])).matches(&e));
+        // Empty AND is TRUE and empty OR is FALSE (RFC 4526), unchanged.
+        assert!(Filter::And(vec![]).matches(&e));
+        assert!(!Filter::Or(vec![]).matches(&e));
+        assert!(not(Filter::Or(vec![])).matches(&e));
+        // NOT of an extensible rule Talaan does not know is Undefined: it matches nothing.
+        assert!(!parse("(!(cn:1.2.3.4:=x))").unwrap().matches(&e));
+    }
+
+    #[test]
+    fn ad_bitwise_rules() {
+        let mut on = Entry::new("uid=a,dc=x");
+        on.set("userAccountControl", vec!["512".into()]);
+        let mut off = Entry::new("uid=b,dc=x");
+        off.set("userAccountControl", vec!["514".into()]);
+        let none = Entry::new("uid=c,dc=x");
+        let mut neg = Entry::new("uid=d,dc=x");
+        neg.set("userAccountControl", vec!["-2".into()]);
+        let enabled = parse("(!(userAccountControl:1.2.840.113556.1.4.803:=2))").unwrap();
+        assert!(enabled.matches(&on));
+        assert!(!enabled.matches(&off));
+        // Absent attribute: the bit test is FALSE, so "enabled" is TRUE (RFC 4511 §4.5.1.7.7).
+        assert!(enabled.matches(&none));
+        assert!(!enabled.matches(&neg));
+        let any = parse("(userAccountControl:1.2.840.113556.1.4.804:=6)").unwrap();
+        assert!(any.matches(&off) && !any.matches(&on));
+        let all = parse("(userAccountControl:1.2.840.113556.1.4.803:=514)").unwrap();
+        assert!(all.matches(&off) && !all.matches(&on));
+        // Not an integer, :dn:, no attribute, an unknown rule, two rules, a space, or another
+        // operator than ':=': Undefined.
+        for f in [
+            "(userAccountControl:1.2.840.113556.1.4.803:=x)",
+            "(userAccountControl:1.2.840.113556.1.4.803:=)",
+            "(userAccountControl:dn:1.2.840.113556.1.4.803:=2)",
+            "(userAccountControl:dn:=2)",
+            "(:1.2.840.113556.1.4.803:=2)",
+            "(cn:caseExactMatch:=x)",
+            "(uac:1.2.840.113556.1.4.803:1.2.840.113556.1.4.804:=2)",
+            "(uac :1.2.840.113556.1.4.803:=2)",
+            "(uac:1.2.840.113556.1.4.803:>=2)",
+            "(uac:1.2.840.113556.1.4.803:~=2)",
+            "(uac:1.2.840.113556.1.4.803=2)",
+        ] {
+            assert_eq!(parse(f).unwrap(), Filter::Undefined, "{f}");
+        }
+        // No rule: equality with the attribute's own rule.
+        assert_eq!(
+            parse("(cn:=x)").unwrap(),
+            Filter::Equal("cn".into(), "x".into())
+        );
+        assert!(parse("(userAccountControl:=514)").unwrap().matches(&off));
+        // An escaped digit, a mixed-case name, and use inside AND/OR.
+        let esc = parse(r"(USERACCOUNTCONTROL:1.2.840.113556.1.4.803:=\32)").unwrap();
+        assert!(esc.matches(&off) && !esc.matches(&on));
+        let both =
+            parse("(&(userAccountControl=*)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))")
+                .unwrap();
+        assert!(both.matches(&on) && !both.matches(&off) && !both.matches(&none));
+        // Multi-valued, spaces, values above 32 bits, and a value that is not an integer.
+        let mut multi = Entry::new("uid=e,dc=x");
+        multi.set("userAccountControl", vec!["x".into(), " 514 ".into()]);
+        assert!(all.matches(&multi));
+        // Outside 32 bits: not a flag word (a value never matches; a mask is Undefined).
+        let mut big = Entry::new("uid=f,dc=x");
+        big.set("userAccountControl", vec!["4294967298".into()]);
+        assert!(enabled.matches(&big));
+        assert_eq!(
+            parse("(userAccountControl:1.2.840.113556.1.4.803:=4294967296)").unwrap(),
+            Filter::Undefined
+        );
+        // -2 and 4294967294 are the same 32 bits, as stored value and as mask.
+        let mut unsigned = Entry::new("uid=h,dc=x");
+        unsigned.set("userAccountControl", vec!["4294967294".into()]);
+        let mut minus_one = Entry::new("uid=i,dc=x");
+        minus_one.set("userAccountControl", vec!["-1".into()]);
+        for m in ["-2", "4294967294"] {
+            let f = parse(&format!("(userAccountControl:1.2.840.113556.1.4.803:={m})")).unwrap();
+            assert!(
+                f.matches(&neg) && f.matches(&unsigned) && f.matches(&minus_one),
+                "{m}"
+            );
+            assert!(!f.matches(&off), "{m}");
+        }
+        let mut junk = Entry::new("uid=g,dc=x");
+        junk.set("userAccountControl", vec!["x".into()]);
+        assert!(enabled.matches(&junk));
+        // Zero mask: every integer has all of no bits, and none of them.
+        let zero_all = parse("(userAccountControl:1.2.840.113556.1.4.803:=0)").unwrap();
+        let zero_any = parse("(userAccountControl:1.2.840.113556.1.4.804:=0)").unwrap();
+        assert!(zero_all.matches(&on) && !zero_any.matches(&on));
+        // A negative mask is two's complement, as a stored negative value is.
+        let neg_mask = parse("(userAccountControl:1.2.840.113556.1.4.803:=-2)").unwrap();
+        assert!(neg_mask.matches(&neg) && !neg_mask.matches(&off));
+        assert!(enabled.mentions("useraccountcontrol"));
     }
 
     #[test]
