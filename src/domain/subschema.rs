@@ -6,6 +6,7 @@
 //! numbers, binary values exactly), which for a few attributes is looser than their RFC says.
 
 use super::entry::Entry;
+use super::matching;
 
 pub const SUBSCHEMA_DN: &str = "cn=Subschema";
 
@@ -15,6 +16,8 @@ const DN: &str = "1.3.6.1.4.1.1466.115.121.1.12";
 const IA5: &str = "1.3.6.1.4.1.1466.115.121.1.26";
 const INTEGER: &str = "1.3.6.1.4.1.1466.115.121.1.27";
 const GENERALIZED_TIME: &str = "1.3.6.1.4.1.1466.115.121.1.24";
+const NAME_AND_UID: &str = "1.3.6.1.4.1.1466.115.121.1.34"; // RFC 4517 3.3.21
+const SUBSTRING_ASSERTION: &str = "1.3.6.1.4.1.1466.115.121.1.58";
 const OID: &str = "1.3.6.1.4.1.1466.115.121.1.38";
 const OCTETS: &str = "1.3.6.1.4.1.1466.115.121.1.40";
 const BOOLEAN: &str = "1.3.6.1.4.1.1466.115.121.1.7";
@@ -70,12 +73,15 @@ const SYNTAXES: &[(&str, &str)] = &[
     (TELEX, "Telex Number"),
     (NIS_TRIPLE, "NIS Netgroup Triple"),
     (BOOT_PARAMETER, "Boot Parameter"),
+    (NAME_AND_UID, "Name And Optional UID"),
+    (SUBSTRING_ASSERTION, "Substring Assertion"),
 ];
 
 // Matching rules: (oid, name, syntax).
 const CASE_IGNORE: &str = "caseIgnoreMatch";
 const CASE_IGNORE_IA5: &str = "caseIgnoreIA5Match";
 const DN_MATCH: &str = "distinguishedNameMatch";
+const UNIQUE_MEMBER_MATCH: &str = "uniqueMemberMatch";
 const INTEGER_MATCH: &str = "integerMatch";
 const TIME_MATCH: &str = "generalizedTimeMatch";
 const OID_MATCH: &str = "objectIdentifierMatch";
@@ -99,6 +105,21 @@ const MATCHING_RULES: &[(&str, &str, &str)] = &[
     ("1.3.6.1.1.16.2", UUID_MATCH, UUID),
     ("2.5.13.8", NUMERIC_MATCH, NUMERIC),
     ("2.5.13.16", BIT_MATCH, BIT_STRING),
+    // Declared by the rules this server implements (RFC 4517 4.2); OIDs checked against that text.
+    ("2.5.13.5", "caseExactMatch", DIR_STRING),
+    ("2.5.13.4", "caseIgnoreSubstringsMatch", SUBSTRING_ASSERTION),
+    (
+        "1.3.6.1.4.1.1466.109.114.3",
+        "caseIgnoreIA5SubstringsMatch",
+        SUBSTRING_ASSERTION,
+    ),
+    ("2.5.13.15", "integerOrderingMatch", INTEGER),
+    (
+        "2.5.13.28",
+        "generalizedTimeOrderingMatch",
+        GENERALIZED_TIME,
+    ),
+    ("2.5.13.23", UNIQUE_MEMBER_MATCH, NAME_AND_UID),
 ];
 
 /// An attribute type. `oper`: server-maintained (USAGE directoryOperation, NO-USER-MODIFICATION).
@@ -360,7 +381,12 @@ pub const ATTRIBUTE_TYPES: &[At] = &[
     at("2.5.4.43", "initials", DIR_STRING, CASE_IGNORE),
     at("2.5.4.44", "generationQualifier", DIR_STRING, CASE_IGNORE),
     at("2.5.4.46", "dnQualifier", DIR_STRING, CASE_IGNORE),
-    at("2.5.4.50", "uniqueMember", DN, DN_MATCH),
+    at(
+        "2.5.4.50",
+        "uniqueMember",
+        NAME_AND_UID,
+        UNIQUE_MEMBER_MATCH,
+    ),
     at("2.5.4.51", "houseIdentifier", DIR_STRING, CASE_IGNORE),
     // RFC 4519 / 1274 (COSINE).
     one(at("0.9.2342.19200300.100.1.25", "dc", IA5, CASE_IGNORE_IA5)),
@@ -865,6 +891,12 @@ pub fn attribute_type(a: &At) -> String {
     let mut s = format!("( {} NAME '{}'", a.oid, a.name);
     if let Some(eq) = a.equality {
         s += &format!(" EQUALITY {eq}");
+        if let Some(ord) = matching::ordering_name(eq) {
+            s += &format!(" ORDERING {ord}");
+        }
+        if let Some(sub) = matching::substr_name(eq) {
+            s += &format!(" SUBSTR {sub}");
+        }
     }
     s += &format!(" SYNTAX {}", a.syntax);
     if a.single {
@@ -1246,7 +1278,7 @@ mod tests {
     fn descriptions_and_structural_class() {
         let e = subschema();
         let at = e.get("attributeTypes").unwrap();
-        assert!(at.contains(&"( 2.5.4.3 NAME 'cn' EQUALITY caseIgnoreMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )".to_string()));
+        assert!(at.contains(&"( 2.5.4.3 NAME 'cn' EQUALITY caseIgnoreMatch SUBSTR caseIgnoreSubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )".to_string()));
         assert!(
             at.iter()
                 .any(|s| s.starts_with("( 1.3.6.1.1.16.4 NAME 'entryUUID'")
@@ -1273,5 +1305,25 @@ mod tests {
             structural_class(&c(&["top", "myAppThing"])),
             Some("myAppThing".into())
         );
+    }
+
+    #[test]
+    fn advertises_ordering_substr_and_unique_member_syntax() {
+        let e = subschema();
+        let at = e.get("attributeTypes").unwrap();
+        let line = |oid: &str| {
+            at.iter()
+                .find(|s| s.starts_with(&format!("( {oid} ")))
+                .unwrap()
+        };
+        assert!(line("1.3.6.1.1.1.1.0").contains("ORDERING integerOrderingMatch"));
+        assert!(line("2.5.18.1").contains("ORDERING generalizedTimeOrderingMatch"));
+        let unique = line("2.5.4.50");
+        assert!(unique.contains("EQUALITY uniqueMemberMatch"));
+        assert!(
+            unique.contains("SYNTAX 1.3.6.1.4.1.1466.115.121.1.34"),
+            "{unique}"
+        );
+        assert!(line("2.5.4.3").contains("SUBSTR caseIgnoreSubstringsMatch"));
     }
 }

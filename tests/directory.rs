@@ -3317,12 +3317,13 @@ fn filters_never_see_password_hashes_now_or_in_the_past() {
                 .unwrap();
             assert!(hits.is_empty(), "{who:?} {f:?}");
         }
-        // Negations can't tell entries apart either: every entry lacks it alike.
+        // Negations can't tell entries apart either. A substring on a binary attribute is
+        // Undefined, so NOT of it matches nothing, for every entry alike.
         let not = Filter::Not(Box::new(sub("userPassword", "{ARGON2}")));
         let n = d
             .search(who, "ou=people,dc=x", Scope::Sub, &not, &[], None)
             .unwrap();
-        assert!(n.iter().any(|e| e.dn == alice) && n.iter().any(|e| e.dn.starts_with("uid=eve")));
+        assert!(n.is_empty(), "{n:?}");
         // compare refuses secrets whatever the options.
         for attr in ["userPassword", "userPassword;x", " USERPASSWORD ;binary"] {
             assert_eq!(
@@ -4258,5 +4259,49 @@ fn replicated_and_restored_events_lose_values_under_protected_oids() {
     assert!(
         d.bind(&Client::default(), "uid=old,ou=people,dc=x", "old-pw-1")
             .is_ok()
+    );
+}
+
+#[test]
+fn compare_follows_the_matching_rule() {
+    let (_, d) = dir_with(|d| d);
+    d.add(&admin(), person("kim")).unwrap();
+    d.add(
+        &admin(),
+        Entry::new("uid=num,ou=people,dc=x")
+            .with("objectClass", &["inetOrgPerson"])
+            .with("cn", &["num"])
+            .with("sn", &["num"])
+            .with("uidNumber", &["1001"]),
+    )
+    .unwrap();
+    let kim = "uid=kim,ou=people,dc=x";
+    let num = "uid=num,ou=people,dc=x";
+    // Text folds case and insignificant spaces; integers compare by value.
+    assert_eq!(d.compare(&admin(), kim, "cn", "KIM"), Ok(true));
+    assert_eq!(d.compare(&admin(), kim, "cn", " kim "), Ok(true));
+    assert_eq!(d.compare(&admin(), num, "uidNumber", "01001"), Ok(true));
+    assert_eq!(d.compare(&admin(), num, "uidNumber", "1002"), Ok(false));
+    // An assertion the rule cannot read is FALSE: compare has no Undefined result (see
+    // directory.rs compare).
+    assert_eq!(d.compare(&admin(), num, "uidNumber", "abc"), Ok(false));
+    // A missing attribute is FALSE, not an error.
+    assert_eq!(d.compare(&admin(), kim, "uidNumber", "1001"), Ok(false));
+    // DN values compare as normalised DNs.
+    d.add(
+        &admin(),
+        Entry::new("cn=admins,ou=groups,dc=x")
+            .with("objectClass", &["groupOfNames"])
+            .with("member", &["uid=kim,ou=people,dc=x"]),
+    )
+    .unwrap();
+    assert_eq!(
+        d.compare(
+            &admin(),
+            "cn=admins,ou=groups,dc=x",
+            "member",
+            "UID=KIM,OU=PEOPLE,DC=X"
+        ),
+        Ok(true)
     );
 }

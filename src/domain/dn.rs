@@ -181,4 +181,41 @@ mod tests {
         );
         assert!(rebase("uid=a,dc=y", "ou=people,dc=x", "dc=z").is_none());
     }
+
+    /// Captured from main before the matching change: `normalize` must not change (design B1).
+    #[test]
+    fn normalize_golden_table() {
+        let table: &[(&str, Option<&str>)] = &[
+            (
+                r#"UID=Alice , ou=People,DC=Example,dc=org"#,
+                Some(r#"uid=alice,ou=people,dc=example,dc=org"#),
+            ),
+            (
+                r#"cn=John Smith,o=Example"#,
+                Some(r#"cn=john smith,o=example"#),
+            ),
+            (r#"CN=A,O=X"#, Some(r#"cn=a,o=x"#)),
+            (r#"  cn=a  ,  o=x  "#, Some(r#"cn=a,o=x"#)),
+            (r#"cn=a\2Cb"#, Some(r#"cn=a\2cb"#)),
+            (r#"cn=a\,b,o=x"#, Some(r#"cn=a\,b,o=x"#)),
+            (r#"cn=a+sn=b"#, Some(r#"cn=a+sn=b"#)),
+            (r#"uid=ÄRGER,dc=example"#, Some(r#"uid=ärger,dc=example"#)),
+            (r#"cn=ΟΔΟΣ,dc=x"#, Some(r#"cn=οδος,dc=x"#)),
+            (r#"cn=john  smith"#, Some(r#"cn=john  smith"#)),
+            (r#"cn=a#'0101'B,o=x"#, Some(r#"cn=a#'0101'b,o=x"#)),
+            (r#"a=b+c,dc=x"#, Some(r#"a=b+c,dc=x"#)),
+            (r#"cn=x\"#, Some(r#"cn=x\"#)),
+            (r#""#, Some(r#""#)),
+            (r#"cn=,dc=x"#, None),
+            (r#"=x"#, None),
+            (r#"nonsense"#, None),
+        ];
+        for (input, want) in table {
+            assert_eq!(
+                normalize(input).ok().as_deref(),
+                *want,
+                "normalize({input:?})"
+            );
+        }
+    }
 }

@@ -9,6 +9,33 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - Filters can use the Active Directory bitwise matching rules 1.2.840.113556.1.4.803 (every bit of the value is set) and 1.2.840.113556.1.4.804 (any bit is set) on integer attributes, as `Filter::Bits`. `Filter::extensible` builds a filter from an extensible match, and the string parser uses it. The "enabled users" filter `(!(userAccountControl:1.2.840.113556.1.4.803:=2))` now selects entries whose userAccountControl does not have bit 2 set, including entries with no userAccountControl. Values are 32-bit flag words, as AD stores them: -2 and 4294967294 are the same bits, and a value outside the 32-bit range never matches. Other extensible matches, and malformed ones, stay Undefined.
 
+### Changed
+- Filter equality, `>=`, `<=`, substrings and the compare operation follow each attribute's matching rule
+  (RFC 4517, RFC 4518). Integers compare by value: `01000`, `+1000` and ` 1000` match `1000`, and `>=` compares
+  them as numbers. DNs compare as normalised DNs: spacing, case, escapes and the order of the parts of a
+  multi-valued RDN do not matter. `createTimestamp` and `modifyTimestamp` compare as times, whatever their zone
+  and fraction. Text folds every letter (not only ASCII), and spaces follow RFC 4518: `(cn=john *)` no longer
+  matches `johnny`, and `(cn=*smith )` and `(cn= john*)` match `John Smith`. `uniqueMember` compares its
+  `#'bits'B` suffix, which must be on both sides or on neither. Stored values are not changed. Writes, RDN checks,
+  group membership and access checks compare as before. Attributes with no ordering rule keep the old `>=` order.
+- `cn=Subschema` advertises the ORDERING and SUBSTR rules of each attribute that has them, and the rules this
+  release implements are listed in `matchingRules`. `uniqueMember` now uses the `uniqueMemberMatch` rule and the
+  NameAndOptionalUID syntax (`1.3.6.1.4.1.1466.115.121.1.34`) in place of DN. Clients that read the schema will see
+  the new syntax. The `#'bits'B` semantics are not in RFC 4517 text and are not confirmed against it yet.
+- A value that is not valid for its attribute's rule makes the filter Undefined, so NOT of it matches nothing.
+  That covers `(uidNumber=abc)` and out-of-range dates such as `20261305120000Z`, whether or not the entry holds
+  the attribute. Before, NOT of these matched every entry. A time whose UTC year is outside 0000 to 9999 is kept as
+  written: it matches an identical stored value and never orders.
+- A substring filter on an attribute with no text matching rule (such as `(uidNumber=1*)`) is Undefined. Before, it
+  compared the raw text.
+  This includes every DN-valued attribute (such as `member`, `uniqueMember`, `memberOf`, `owner`, `manager`):
+  substring filters on them are Undefined, so NOT of them matches nothing. Before, they compared the raw text.
+- The compare operation returns FALSE for an assertion its attribute's rule cannot read, because compare has no
+  Undefined result. Before, it also returned FALSE.
+- Release this together with talaan-store-redb LAYOUT 4, which rebuilds the index keys by rule on first start.
+  Core alone with the old store can drop a match on an indexed attribute: a stored `01000` is not found by
+  `(uidNumber=1000)`. Do not tag or release one without the other.
+
 ### Fixed
 - An extensible match with no rule, such as `(cn:=x)`, is now an equality match with the attribute's own rule, as RFC 4511 says. Before, it matched nothing.
 - A NOT over a filter Talaan cannot evaluate now matches nothing, as RFC 4511 §4.5.1.7 requires. Before, it matched every entry the search could otherwise return. A filter Talaan cannot evaluate is an extensible match (`attr:rule:=value`) with a rule other than the AD bitwise rules below, or an AND/OR that contains one without being settled by its other parts. AND and OR now use the RFC's three-valued rules: an AND with a false part is false, and an OR with a true part is true. Searches return only entries the caller may read, as before.

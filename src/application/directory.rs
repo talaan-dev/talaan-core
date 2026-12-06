@@ -2217,7 +2217,10 @@ impl Directory {
         {
             return Err(DirError::InsufficientAccess);
         }
-        Ok(e.has_value(attr, value))
+        // An assertion the rule cannot read is FALSE here, not Undefined: compare has no
+        // Undefined result. Filters still treat it as Undefined. Pinned at the entry level by
+        // write_path_stays_exact_while_filters_match_by_rule (filter.rs).
+        Ok(e.has_matching_value(attr, value))
     }
 
     /// Who changed an entry, when, and what it looked like after each change. Anyone but the
