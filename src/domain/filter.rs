@@ -147,6 +147,16 @@ impl Filter {
                 .unwrap_or(Some(true)),
             Filter::Not(f) => f.eval(e).map(|b| !b),
             Filter::Undefined => None,
+            // A value the rule cannot read (not a 32-bit integer) is Undefined for that value
+            // (RFC 4511 §4.5.1.7.7): TRUE if any value matches, else Undefined if any is unreadable.
+            Filter::Bits { .. } if self.leaf(e) => Some(true),
+            Filter::Bits { attr, .. } => {
+                if values(e, attr).iter().any(|v| int(v).is_none()) {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
             _ => Some(self.leaf(e)),
         }
     }
@@ -459,10 +469,15 @@ mod tests {
         let mut multi = Entry::new("uid=e,dc=x");
         multi.set("userAccountControl", vec!["x".into(), " 514 ".into()]);
         assert!(all.matches(&multi));
-        // Outside 32 bits: not a flag word (a value never matches; a mask is Undefined).
+        // Outside 32 bits: not a flag word. A value is Undefined, so neither the test nor its NOT
+        // matches (a corrupt flag word never counts as enabled); a mask makes the filter Undefined.
         let mut big = Entry::new("uid=f,dc=x");
         big.set("userAccountControl", vec!["4294967298".into()]);
-        assert!(enabled.matches(&big));
+        assert!(!enabled.matches(&big));
+        assert!(!all.matches(&big));
+        let mut junk = Entry::new("uid=g,dc=x");
+        junk.set("userAccountControl", vec!["junk".into()]);
+        assert!(!enabled.matches(&junk) && !all.matches(&junk));
         assert_eq!(
             parse("(userAccountControl:1.2.840.113556.1.4.803:=4294967296)").unwrap(),
             Filter::Undefined
@@ -480,9 +495,6 @@ mod tests {
             );
             assert!(!f.matches(&off), "{m}");
         }
-        let mut junk = Entry::new("uid=g,dc=x");
-        junk.set("userAccountControl", vec!["x".into()]);
-        assert!(enabled.matches(&junk));
         // Zero mask: every integer has all of no bits, and none of them.
         let zero_all = parse("(userAccountControl:1.2.840.113556.1.4.803:=0)").unwrap();
         let zero_any = parse("(userAccountControl:1.2.840.113556.1.4.804:=0)").unwrap();
