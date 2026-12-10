@@ -627,4 +627,32 @@ mod tests {
         assert!(parse("(uniqueMember=UID=A,DC=X)").unwrap().matches(&e));
         assert!(!parse("(uniqueMember=uid=b,dc=x)").unwrap().matches(&e));
     }
+
+    #[test]
+    fn unreadable_flag_values_are_undefined_under_bits_and_not() {
+        let ent = |vals: &[&str]| Entry::new("uid=r,dc=x").with("userAccountControl", vals);
+        let and = parse("(userAccountControl:1.2.840.113556.1.4.803:=2)").unwrap();
+        let or = parse("(userAccountControl:1.2.840.113556.1.4.804:=2)").unwrap();
+        let not_and = parse("(!(userAccountControl:1.2.840.113556.1.4.803:=2))").unwrap();
+        let not_or = parse("(!(userAccountControl:1.2.840.113556.1.4.804:=2))").unwrap();
+        // (a) and (b): a single unreadable value, junk or out of 32 bits, is Undefined; NOT too.
+        for v in ["abc", "4294967296"] {
+            let e = ent(&[v]);
+            for f in [&and, &or, &not_and, &not_or] {
+                assert!(!f.matches(&e), "{v}");
+            }
+        }
+        // (c): one value matches (514 has bit 2), so TRUE despite the unreadable value.
+        let c = ent(&["514", "abc"]);
+        assert!(and.matches(&c) && or.matches(&c));
+        assert!(!not_and.matches(&c) && !not_or.matches(&c));
+        // (d): no readable value matches, so Undefined: neither the test nor its NOT.
+        let d = ent(&["512", "abc"]);
+        assert!(!and.matches(&d) && !or.matches(&d));
+        assert!(!not_and.matches(&d) && !not_or.matches(&d));
+        // (e): no rule is equality with the attribute's matching rule, not a bit test.
+        let eq = parse("(userAccountControl:=512)").unwrap();
+        assert!(eq.matches(&ent(&["512"])));
+        assert!(!eq.matches(&ent(&["513"])));
+    }
 }
