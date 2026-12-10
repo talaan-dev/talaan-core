@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Filter equality, `>=`, `<=`, substrings and the compare operation follow each attribute's matching rule
+  (RFC 4517, RFC 4518). Integers compare by value: `01000`, `+1000` and ` 1000` match `1000`, and `>=` compares
+  them as numbers. DNs compare as normalised DNs: spacing, case, escapes and the order of the parts of a
+  multi-valued RDN do not matter. `createTimestamp` and `modifyTimestamp` compare as times, whatever their zone
+  and fraction. Text folds every letter (not only ASCII), and spaces follow RFC 4518: `(cn=john *)` no longer
+  matches `johnny`, and `(cn=*smith )` and `(cn= john*)` match `John Smith`. `uniqueMember` compares its
+  `#'bits'B` suffix, which must be on both sides or on neither. Stored values are not changed. Writes, RDN checks,
+  group membership and access checks compare as before. Attributes with no ordering rule keep the old `>=` order.
+- `cn=Subschema` advertises the ORDERING and SUBSTR rules of each attribute that has them, and the rules this
+  release implements are listed in `matchingRules`. `uniqueMember` now uses the `uniqueMemberMatch` rule and the
+  NameAndOptionalUID syntax (`1.3.6.1.4.1.1466.115.121.1.34`) in place of DN. Clients that read the schema will see
+  the new syntax. The `#'bits'B` semantics are not in RFC 4517 text and are not confirmed against it yet.
+- A value that is not valid for its attribute's rule makes the filter Undefined, so NOT of it matches nothing.
+  That covers `(uidNumber=abc)` and out-of-range dates such as `20261305120000Z`, whether or not the entry holds
+  the attribute. Before, NOT of these matched every entry. A time whose UTC year is outside 0000 to 9999 is kept as
+  written: it matches an identical stored value and never orders.
+- A substring filter on an attribute with no text matching rule (such as `(uidNumber=1*)`) is Undefined. Before, it
+  compared the raw text.
+  This includes every DN-valued attribute (such as `member`, `uniqueMember`, `memberOf`, `owner`, `manager`):
+  substring filters on them are Undefined, so NOT of them matches nothing. Before, they compared the raw text.
+- The compare operation returns FALSE for an assertion its attribute's rule cannot read, because compare has no
+  Undefined result. Before, it also returned FALSE.
+- Release this together with talaan-store-redb LAYOUT 4, which rebuilds the index keys by rule on first start.
+  Core alone with the old store can drop a match on an indexed attribute: a stored `01000` is not found by
+  `(uidNumber=1000)`. Do not tag or release one without the other.
+
 ## [0.4.22] - 2026-12-07
 
 This release reaches every Talaan release from 0.4.1 on when it is built without its Cargo.lock (`cargo install talaan` without `--locked`), which takes the newest talaan-core 0.4.x. It is published together with talaan-ldap 0.4.3 (for Talaan 0.4.1 to 0.6.x) and talaan-ldap 0.5.1 (for Talaan 0.7.x), which send LDAP extensible matches to the new rules. Update talaan-core and talaan-ldap together: with this release and an older talaan-ldap, a NOT over an extensible match, such as the AD "enabled users" filter, matches nothing.

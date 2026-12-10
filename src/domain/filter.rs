@@ -1,6 +1,8 @@
 //! Search filters (RFC 4511 §4.5.1), independent of any wire format.
 
 use super::entry::Entry;
+use super::matching;
+use std::cmp::Ordering;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
@@ -72,36 +74,30 @@ fn values<'a>(e: &'a Entry, attr: &str) -> &'a [String] {
     e.get(attr).unwrap_or(&[])
 }
 
-fn substring_match(
-    v: &str,
-    initial: &Option<String>,
-    any: &[String],
-    last: &Option<String>,
-) -> bool {
-    let v = v.to_lowercase();
-    let mut rest = v.as_str();
-    if let Some(i) = initial {
-        match rest.strip_prefix(i.to_lowercase().as_str()) {
-            Some(r) => rest = r,
-            None => return false,
-        }
-    }
-    for a in any {
-        let a = a.to_lowercase();
-        match rest.find(&a) {
-            Some(p) => rest = &rest[p + a.len()..],
-            None => return false,
-        }
-    }
-    last.as_ref()
-        .is_none_or(|l| rest.ends_with(&l.to_lowercase()))
-}
-
-/// Compare as integers when both sides parse, else case-insensitively as text.
-fn order(a: &str, b: &str) -> std::cmp::Ordering {
+/// Ordering for an attribute with no ordering rule (decision 2 in the design): compare as
+/// integers when both sides parse, else case-insensitively as text.
+fn order(a: &str, b: &str) -> Ordering {
     match (a.parse::<i64>(), b.parse::<i64>()) {
         (Ok(x), Ok(y)) => x.cmp(&y),
         _ => a.to_lowercase().cmp(&b.to_lowercase()),
+    }
+}
+
+/// `>=` or `<=` over the values of `attr`. An assertion value that is not valid for the
+/// attribute's ordering rule is Undefined.
+fn ordered(e: &Entry, attr: &str, q: &str, keep: fn(Ordering) -> bool) -> Option<bool> {
+    match matching::ordering_rule(attr) {
+        Some(rule) => {
+            // Checked before the loop: an out-of-range date must be Undefined even when no entry
+            // holds the attribute, or NOT would flip it to true.
+            matching::compare(rule, q, q)?;
+            Some(
+                values(e, attr)
+                    .iter()
+                    .any(|x| matching::compare(rule, x, q).is_some_and(keep)),
+            )
+        }
+        None => Some(values(e, attr).iter().any(|x| keep(order(x, q)))),
     }
 }
 
@@ -147,48 +143,61 @@ impl Filter {
                 .unwrap_or(Some(true)),
             Filter::Not(f) => f.eval(e).map(|b| !b),
             Filter::Undefined => None,
-            // A value the rule cannot read (not a 32-bit integer) is Undefined for that value
-            // (RFC 4511 §4.5.1.7.7): TRUE if any value matches, else Undefined if any is unreadable.
-            Filter::Bits { .. } if self.leaf(e) => Some(true),
-            Filter::Bits { attr, .. } => {
-                if values(e, attr).iter().any(|v| int(v).is_none()) {
-                    None
-                } else {
-                    Some(false)
-                }
-            }
-            _ => Some(self.leaf(e)),
+            _ => self.leaf(e),
         }
     }
 
-    fn leaf(&self, e: &Entry) -> bool {
-        match self {
+    fn leaf(&self, e: &Entry) -> Option<bool> {
+        Some(match self {
             Filter::And(_) | Filter::Or(_) | Filter::Not(_) => unreachable!("handled in eval"),
             // Every entry has an objectClass; clients use (objectClass=*) to mean "all".
             Filter::Present(a) => a.eq_ignore_ascii_case("objectclass") || e.get(a).is_some(),
-            Filter::Equal(a, v) => e.has_value(a, v),
+            Filter::Equal(a, v) => {
+                // An assertion value the rule cannot read is Undefined (RFC 4511 4.5.1.7).
+                matching::rules_for(a).canonical(v)?;
+                e.has_matching_value(a, v)
+            }
             Filter::Substring {
                 attr,
                 initial,
                 any,
                 last,
-            } => values(e, attr)
-                .iter()
-                .any(|v| substring_match(v, initial, any, last)),
-            Filter::GreaterOrEqual(a, v) => values(e, a).iter().any(|x| order(x, v).is_ge()),
-            Filter::LessOrEqual(a, v) => values(e, a).iter().any(|x| order(x, v).is_le()),
-            // A value that is not an integer does not match; negative AD values are 32-bit signed.
-            Filter::Bits { attr, mask, all } => values(e, attr).iter().any(|v| {
-                int(v).is_some_and(|n| {
-                    if *all {
-                        n & mask == *mask
-                    } else {
-                        n & mask != 0
+            } => {
+                let rule = matching::rules_for(attr);
+                // Substrings exist only for text rules; any other attribute is Undefined (RFC 4511 4.5.1.7).
+                if !rule.is_text() {
+                    return None;
+                }
+                values(e, attr)
+                    .iter()
+                    .any(|v| matching::substring(rule, v, initial.as_deref(), any, last.as_deref()))
+            }
+            Filter::GreaterOrEqual(a, v) => return ordered(e, a, v, Ordering::is_ge),
+            Filter::LessOrEqual(a, v) => return ordered(e, a, v, Ordering::is_le),
+            // TRUE if any value matches. A value that is not a 32-bit integer is Undefined for that
+            // value (RFC 4511 §4.5.1.7.7), so the filter is Undefined unless some value matched.
+            // Negative AD values are 32-bit signed.
+            Filter::Bits { attr, mask, all } => {
+                let mut unreadable = false;
+                for v in values(e, attr) {
+                    match int(v) {
+                        Some(n) => {
+                            let hit = if *all {
+                                n & mask == *mask
+                            } else {
+                                n & mask != 0
+                            };
+                            if hit {
+                                return Some(true);
+                            }
+                        }
+                        None => unreadable = true,
                     }
-                })
-            }),
-            Filter::Undefined => false, // eval returns None first; kept total so no arm panics
-        }
+                }
+                return if unreadable { None } else { Some(false) };
+            }
+            Filter::Undefined => return None,
+        })
     }
 }
 
@@ -546,5 +555,104 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn unreadable_assertions_are_undefined_even_under_not() {
+        let e = alice();
+        let bare = Entry::new("uid=b,dc=x").with("uid", &["b"]);
+        for s in ["(uidNumber=abc)", "(!(uidNumber=abc))"] {
+            assert_eq!(parse(s).unwrap().eval(&e), None, "{s}");
+        }
+        // An out-of-range date is Undefined whether or not the entry holds the attribute, so NOT
+        // cannot turn it into a match.
+        let not_after = parse("(!(createTimestamp>=20261305120000Z))").unwrap();
+        assert!(!not_after.matches(&bare));
+        let stamped = bare.clone().with("createTimestamp", &["20261205120000Z"]);
+        assert!(!not_after.matches(&stamped));
+    }
+
+    #[test]
+    fn ordering_on_integer_and_time_through_filters() {
+        let e = alice().with("createTimestamp", &["20261205120000Z"]);
+        assert!(parse("(uidNumber>=1000)").unwrap().matches(&e));
+        assert!(parse("(uidNumber<=1001)").unwrap().matches(&e));
+        assert!(!parse("(uidNumber<=1000)").unwrap().matches(&e));
+        // Integers order numerically, not as text: "9" is below "1001".
+        let numeric = Entry::new("uid=n,dc=x").with("uidNumber", &["9"]);
+        assert!(!parse("(uidNumber>=1001)").unwrap().matches(&numeric));
+        assert!(
+            parse("(createTimestamp>=20261205120000Z)")
+                .unwrap()
+                .matches(&e)
+        );
+        assert!(
+            parse("(createTimestamp<=20261205120000Z)")
+                .unwrap()
+                .matches(&e)
+        );
+        assert!(
+            !parse("(createTimestamp>=20261205120001Z)")
+                .unwrap()
+                .matches(&e)
+        );
+        assert!(
+            parse("(!(createTimestamp>=20261205120001Z))")
+                .unwrap()
+                .matches(&e)
+        );
+    }
+
+    #[test]
+    fn substrings_are_undefined_on_non_text_rules() {
+        let e = alice().with("uidNumber", &["+1000"]);
+        assert_eq!(parse("(uidNumber=1*)").unwrap().eval(&e), None);
+        assert!(parse("(cn=Ali*)").unwrap().matches(&e));
+    }
+
+    #[test]
+    fn write_path_stays_exact_while_filters_match_by_rule() {
+        let e = alice();
+        // `01001` is the same integer as the stored 1001: the rule matches it, the exact check does not.
+        assert!(!e.has_value("uidNumber", "01001"));
+        assert!(e.has_matching_value("uidNumber", "01001"));
+        assert!(parse("(uidNumber=01001)").unwrap().matches(&e));
+        // The write-path guard is `has_value`; `has_matching_value` is what compare and filters use.
+        assert!(!e.has_matching_value("uidNumber", "abc"));
+    }
+
+    #[test]
+    fn unique_member_matches_by_dn_through_filters() {
+        let e = Entry::new("cn=g,dc=x").with("uniqueMember", &["uid=a,dc=x"]);
+        assert!(parse("(uniqueMember=UID=A,DC=X)").unwrap().matches(&e));
+        assert!(!parse("(uniqueMember=uid=b,dc=x)").unwrap().matches(&e));
+    }
+
+    #[test]
+    fn unreadable_flag_values_are_undefined_under_bits_and_not() {
+        let ent = |vals: &[&str]| Entry::new("uid=r,dc=x").with("userAccountControl", vals);
+        let and = parse("(userAccountControl:1.2.840.113556.1.4.803:=2)").unwrap();
+        let or = parse("(userAccountControl:1.2.840.113556.1.4.804:=2)").unwrap();
+        let not_and = parse("(!(userAccountControl:1.2.840.113556.1.4.803:=2))").unwrap();
+        let not_or = parse("(!(userAccountControl:1.2.840.113556.1.4.804:=2))").unwrap();
+        // (a) and (b): a single unreadable value, junk or out of 32 bits, is Undefined; NOT too.
+        for v in ["abc", "4294967296"] {
+            let e = ent(&[v]);
+            for f in [&and, &or, &not_and, &not_or] {
+                assert!(!f.matches(&e), "{v}");
+            }
+        }
+        // (c): one value matches (514 has bit 2), so TRUE despite the unreadable value.
+        let c = ent(&["514", "abc"]);
+        assert!(and.matches(&c) && or.matches(&c));
+        assert!(!not_and.matches(&c) && !not_or.matches(&c));
+        // (d): no readable value matches, so Undefined: neither the test nor its NOT.
+        let d = ent(&["512", "abc"]);
+        assert!(!and.matches(&d) && !or.matches(&d));
+        assert!(!not_and.matches(&d) && !not_or.matches(&d));
+        // (e): no rule is equality with the attribute's matching rule, not a bit test.
+        let eq = parse("(userAccountControl:=512)").unwrap();
+        assert!(eq.matches(&ent(&["512"])));
+        assert!(!eq.matches(&ent(&["513"])));
     }
 }
