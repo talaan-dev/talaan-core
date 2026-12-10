@@ -6,9 +6,6 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Added
-- Filters can use the Active Directory bitwise matching rules 1.2.840.113556.1.4.803 (every bit of the value is set) and 1.2.840.113556.1.4.804 (any bit is set) on integer attributes, as `Filter::Bits`. `Filter::extensible` builds a filter from an extensible match, and the string parser uses it. The "enabled users" filter `(!(userAccountControl:1.2.840.113556.1.4.803:=2))` now selects entries whose userAccountControl does not have bit 2 set, including entries with no userAccountControl. Values are 32-bit flag words, as AD stores them: -2 and 4294967294 are the same bits, and a value outside the 32-bit range never matches. Other extensible matches, and malformed ones, stay Undefined.
-
 ### Changed
 - Filter equality, `>=`, `<=`, substrings and the compare operation follow each attribute's matching rule
   (RFC 4517, RFC 4518). Integers compare by value: `01000`, `+1000` and ` 1000` match `1000`, and `>=` compares
@@ -35,6 +32,17 @@ All notable changes to this project are documented here. The format follows
 - Release this together with talaan-store-redb LAYOUT 4, which rebuilds the index keys by rule on first start.
   Core alone with the old store can drop a match on an indexed attribute: a stored `01000` is not found by
   `(uidNumber=1000)`. Do not tag or release one without the other.
+
+## [0.4.22] - 2026-12-07
+
+This release reaches every Talaan release from 0.4.1 on when it is built without its Cargo.lock (`cargo install talaan` without `--locked`), which takes the newest talaan-core 0.4.x. It is published together with talaan-ldap 0.4.3 (for Talaan 0.4.1 to 0.6.x) and talaan-ldap 0.5.1 (for Talaan 0.7.x), which send LDAP extensible matches to the new rules. Update talaan-core and talaan-ldap together: with this release and an older talaan-ldap, a NOT over an extensible match, such as the AD "enabled users" filter, matches nothing.
+
+The same filter rules apply to the HTTP API's `?filter=` search (talaan-api), which parses filters with this crate.
+
+`Filter` gains the public variant `Filter::Bits`. `Filter` is not `#[non_exhaustive]`, so code outside this crate that matches every variant without a `_` arm must add one. Talaan 0.4.4, 0.5.3, 0.6.4 and 0.7.1 (default features) build with it unchanged.
+
+### Added
+- Filters can use the Active Directory bitwise matching rules 1.2.840.113556.1.4.803 (every bit of the value is set) and 1.2.840.113556.1.4.804 (any bit is set) on integer attributes, as `Filter::Bits`. `Filter::extensible` builds a filter from an extensible match, and the string parser uses it. The "enabled users" filter `(!(userAccountControl:1.2.840.113556.1.4.803:=2))` now selects entries whose userAccountControl does not have bit 2 set, including entries with no userAccountControl. Values are 32-bit flag words, as AD stores them: -2 and 4294967294 are the same bits. A stored value that is not a 32-bit integer is Undefined for the rule (RFC 4511), so neither the test nor its NOT selects an entry with only such values: a corrupt userAccountControl never counts as enabled. A mask outside the 32-bit range makes the filter Undefined. Other extensible matches, and malformed ones, stay Undefined.
 
 ### Fixed
 - An extensible match with no rule, such as `(cn:=x)`, is now an equality match with the attribute's own rule, as RFC 4511 says. Before, it matched nothing.

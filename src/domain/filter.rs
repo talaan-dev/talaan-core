@@ -174,16 +174,28 @@ impl Filter {
             }
             Filter::GreaterOrEqual(a, v) => return ordered(e, a, v, Ordering::is_ge),
             Filter::LessOrEqual(a, v) => return ordered(e, a, v, Ordering::is_le),
-            // A value that is not an integer does not match; negative AD values are 32-bit signed.
-            Filter::Bits { attr, mask, all } => values(e, attr).iter().any(|v| {
-                int(v).is_some_and(|n| {
-                    if *all {
-                        n & mask == *mask
-                    } else {
-                        n & mask != 0
+            // TRUE if any value matches. A value that is not a 32-bit integer is Undefined for that
+            // value (RFC 4511 §4.5.1.7.7), so the filter is Undefined unless some value matched.
+            // Negative AD values are 32-bit signed.
+            Filter::Bits { attr, mask, all } => {
+                let mut unreadable = false;
+                for v in values(e, attr) {
+                    match int(v) {
+                        Some(n) => {
+                            let hit = if *all {
+                                n & mask == *mask
+                            } else {
+                                n & mask != 0
+                            };
+                            if hit {
+                                return Some(true);
+                            }
+                        }
+                        None => unreadable = true,
                     }
-                })
-            }),
+                }
+                return if unreadable { None } else { Some(false) };
+            }
             Filter::Undefined => return None,
         })
     }
@@ -466,10 +478,15 @@ mod tests {
         let mut multi = Entry::new("uid=e,dc=x");
         multi.set("userAccountControl", vec!["x".into(), " 514 ".into()]);
         assert!(all.matches(&multi));
-        // Outside 32 bits: not a flag word (a value never matches; a mask is Undefined).
+        // Outside 32 bits: not a flag word. A value is Undefined, so neither the test nor its NOT
+        // matches (a corrupt flag word never counts as enabled); a mask makes the filter Undefined.
         let mut big = Entry::new("uid=f,dc=x");
         big.set("userAccountControl", vec!["4294967298".into()]);
-        assert!(enabled.matches(&big));
+        assert!(!enabled.matches(&big));
+        assert!(!all.matches(&big));
+        let mut junk = Entry::new("uid=g,dc=x");
+        junk.set("userAccountControl", vec!["junk".into()]);
+        assert!(!enabled.matches(&junk) && !all.matches(&junk));
         assert_eq!(
             parse("(userAccountControl:1.2.840.113556.1.4.803:=4294967296)").unwrap(),
             Filter::Undefined
@@ -487,9 +504,6 @@ mod tests {
             );
             assert!(!f.matches(&off), "{m}");
         }
-        let mut junk = Entry::new("uid=g,dc=x");
-        junk.set("userAccountControl", vec!["x".into()]);
-        assert!(enabled.matches(&junk));
         // Zero mask: every integer has all of no bits, and none of them.
         let zero_all = parse("(userAccountControl:1.2.840.113556.1.4.803:=0)").unwrap();
         let zero_any = parse("(userAccountControl:1.2.840.113556.1.4.804:=0)").unwrap();
