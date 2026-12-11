@@ -1604,7 +1604,8 @@ impl Directory {
             .flatten()
             .map_or_else(|| user.to_string(), |e| e.dn);
         let groups: Vec<String> = self
-            .groups_at(&shown, user, None, true)
+            .groups_at(&shown, user, None, true, None)
+            .unwrap_or_default()
             .iter()
             .filter_map(|g| dn::normalize(g).ok())
             .collect();
@@ -2037,16 +2038,19 @@ impl Directory {
         let mut late = false;
         let mut full = false;
         let mut kept = 0usize;
+        // Per-entry lookups (memberOf, the children counts) each read the store, so with them the
+        // clock is read for every candidate; otherwise every 256, as the clock costs more than a match.
+        let every = if want_member_of || want_subs { 1 } else { 256 };
         let out: Vec<Entry> = candidates
             .into_iter()
             .enumerate()
             .filter_map(|(i, e)| {
-                // Checked every 256 entries: the clock costs more than one match.
                 if full {
                     return None;
                 }
                 if late
-                    || (i % 256 == 255 && deadline.is_some_and(|d| std::time::Instant::now() > d))
+                    || (i % every == every - 1
+                        && deadline.is_some_and(|d| std::time::Instant::now() > d))
                 {
                     late = true;
                     return None;
@@ -2061,12 +2065,20 @@ impl Directory {
                 // not attributes the rules hide, and never secrets (`userPassword` and its options),
                 // which nobody reads back. Otherwise a substring filter walks out a hash.
                 let mut e = self.readable(who, &d, e)?.redacted();
-                if want_member_of {
-                    self.add_member_of(who, &mut e, &d, at_seq, &mut group_seen);
+                if want_member_of
+                    && self
+                        .add_member_of(who, &mut e, &d, at_seq, &mut group_seen, deadline)
+                        .is_none()
+                {
+                    late = true;
+                    return None;
                 }
                 if want_subs {
                     // Count only children the requester may see, or hidden entries would show.
-                    let n = self.visible_children(who, &d, at_seq);
+                    let Some(n) = self.visible_children(who, &d, at_seq, deadline) else {
+                        late = true;
+                        return None;
+                    };
                     e.set(
                         "hasSubordinates",
                         vec![if n > 0 { "TRUE" } else { "FALSE" }.into()],
@@ -2110,8 +2122,9 @@ impl Directory {
         norm: &str,
         at: Option<u64>,
         seen: &mut std::collections::HashMap<String, bool>,
-    ) {
-        let mut groups = self.groups_at(&e.dn.clone(), norm, at, self.nested_groups);
+        deadline: Option<std::time::Instant>,
+    ) -> Option<()> {
+        let mut groups = self.groups_at(&e.dn.clone(), norm, at, self.nested_groups, deadline)?;
         if !matches!(who, Principal::Admin(_)) {
             groups.retain(|g| {
                 let Ok(gn) = dn::normalize(g) else {
@@ -2127,11 +2140,20 @@ impl Directory {
             });
         }
         e.set("memberOf", groups);
+        Some(())
     }
 
     /// The groups of the entry at `norm` (stored as `shown`), as stored DNs. With `transitive`,
     /// also the groups of those groups, breadth first; cycles are harmless, depth is capped.
-    fn groups_at(&self, shown: &str, norm: &str, at: Option<u64>, transitive: bool) -> Vec<String> {
+    /// `None`: cut short at `deadline` (see [`EntryStore::candidates_at_until`]).
+    fn groups_at(
+        &self,
+        shown: &str,
+        norm: &str,
+        at: Option<u64>,
+        transitive: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<Vec<String>> {
         const MAX_DEPTH: usize = 16;
         let mut out: Vec<String> = Vec::new();
         let mut seen: Vec<String> = vec![norm.to_string()];
@@ -2139,7 +2161,7 @@ impl Directory {
         for _ in 0..MAX_DEPTH {
             let mut next = Vec::new();
             for (shown, norm) in &level {
-                for g in self.direct_groups(shown, norm, at) {
+                for g in self.direct_groups(shown, norm, at, deadline)? {
                     let Ok(gn) = dn::normalize(&g) else { continue };
                     if !seen.contains(&gn) {
                         seen.push(gn.clone());
@@ -2153,17 +2175,27 @@ impl Directory {
             }
             level = next;
         }
-        out
+        Some(out)
     }
 
     /// Groups whose `member` or `uniqueMember` names `norm` directly.
-    fn direct_groups(&self, shown: &str, norm: &str, at: Option<u64>) -> Vec<String> {
+    /// `None`: cut short at `deadline`.
+    fn direct_groups(
+        &self,
+        shown: &str,
+        norm: &str,
+        at: Option<u64>,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<Vec<String>> {
         let mut groups: Vec<String> = Vec::new();
         for attr in ["member", "uniqueMember"] {
             for value in [shown.to_string(), norm.to_string()] {
                 let f = Filter::Equal(attr.into(), value);
                 let found = match at {
-                    Some(seq) => self.store.candidates_at(seq, "", Scope::Sub, &f),
+                    Some(seq) => self
+                        .store
+                        .candidates_at_until(seq, "", Scope::Sub, &f, deadline)
+                        .transpose()?,
                     None => self.store.candidates("", Scope::Sub, &f),
                 };
                 if let Ok(found) = found {
@@ -2178,7 +2210,7 @@ impl Directory {
                 }
             }
         }
-        groups
+        Some(groups)
     }
 
     /// The groups an entry belongs to, as stored DNs: directly, or (with `transitive`) also
@@ -2186,25 +2218,43 @@ impl Directory {
     pub fn groups_of(&self, target: &str, transitive: bool) -> Result<Vec<String>, DirError> {
         let norm = dn::normalize(target)?;
         let shown = self.store.get(&norm)?.ok_or(DirError::NoSuchObject)?.dn;
-        Ok(self.groups_at(&shown, &norm, None, transitive))
+        // No deadline, so no cut: the lookups all complete.
+        Ok(self
+            .groups_at(&shown, &norm, None, transitive, None)
+            .unwrap_or_default())
     }
 
     /// How many entries directly below `norm` the requester may read.
-    fn visible_children(&self, who: &Principal, norm: &str, at: Option<u64>) -> usize {
+    /// `None`: cut short at `deadline`.
+    fn visible_children(
+        &self,
+        who: &Principal,
+        norm: &str,
+        at: Option<u64>,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<usize> {
         let any = Filter::Present("objectClass".into());
         let kids = match at {
-            Some(seq) => self.store.candidates_at(seq, norm, Scope::One, &any),
+            Some(seq) => match self
+                .store
+                .candidates_at_until(seq, norm, Scope::One, &any, deadline)
+            {
+                Ok(None) => return None,
+                other => other.map(Option::unwrap_or_default),
+            },
             None => self.store.candidates(norm, Scope::One, &any),
         };
-        kids.unwrap_or_default()
-            .into_iter()
-            .filter(|k| {
-                dn::normalize(&k.dn).is_ok_and(|kd| {
-                    dn::in_scope(&kd, norm, Scope::One)
-                        && self.readable(who, &kd, k.clone()).is_some()
+        Some(
+            kids.unwrap_or_default()
+                .into_iter()
+                .filter(|k| {
+                    dn::normalize(&k.dn).is_ok_and(|kd| {
+                        dn::in_scope(&kd, norm, Scope::One)
+                            && self.readable(who, &kd, k.clone()).is_some()
+                    })
                 })
-            })
-            .count()
+                .count(),
+        )
     }
 
     pub fn compare(

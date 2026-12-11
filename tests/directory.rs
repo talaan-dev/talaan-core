@@ -10,13 +10,39 @@ struct MemStore {
     log: Mutex<Vec<DirectoryEvent>>,
     /// A DN whose `get` fails, to test what happens when the store can't be read.
     fail_get: Mutex<Option<String>>,
-    /// Slow replays: each `candidates_at_until` sleeps this long before it reads.
+    /// Slow replays: each `candidates_at` and `candidates_at_until` sleeps this long before it reads.
     replay_pause: Mutex<Option<std::time::Duration>>,
+    /// When each `candidates_at` and `candidates_at_until` call started.
+    candidate_calls: Mutex<Vec<std::time::Instant>>,
 }
 
 impl MemStore {
     fn state(&self) -> std::collections::BTreeMap<String, Entry> {
         replay(self.log.lock().unwrap().iter())
+    }
+}
+
+impl MemStore {
+    fn pause(&self) {
+        if let Some(p) = *self.replay_pause.lock().unwrap() {
+            std::thread::sleep(p);
+        }
+    }
+    /// What the trait's default `candidates_at` returns: the whole past, or its base for `Base`.
+    fn replay_candidates(
+        &self,
+        seq: u64,
+        base: &str,
+        scope: Scope,
+    ) -> Result<Vec<Entry>, StoreError> {
+        let all = self.entries_at(seq)?;
+        Ok(match scope {
+            Scope::Base => all
+                .into_iter()
+                .filter(|e| talaan_core::domain::dn::normalize(&e.dn).is_ok_and(|d| d == base))
+                .collect(),
+            _ => all,
+        })
     }
 }
 
@@ -94,21 +120,37 @@ impl EntryStore for MemStore {
                 .collect(),
         )
     }
+    fn candidates_at(
+        &self,
+        seq: u64,
+        base: &str,
+        scope: Scope,
+        _filter: &Filter,
+    ) -> Result<Vec<Entry>, StoreError> {
+        self.candidate_calls
+            .lock()
+            .unwrap()
+            .push(std::time::Instant::now());
+        self.pause();
+        self.replay_candidates(seq, base, scope)
+    }
     fn candidates_at_until(
         &self,
         seq: u64,
         base: &str,
         scope: Scope,
-        filter: &Filter,
+        _filter: &Filter,
         deadline: Option<std::time::Instant>,
     ) -> Result<Option<Vec<Entry>>, StoreError> {
-        if let Some(p) = *self.replay_pause.lock().unwrap() {
-            std::thread::sleep(p);
-        }
+        self.candidate_calls
+            .lock()
+            .unwrap()
+            .push(std::time::Instant::now());
+        self.pause();
         if deadline.is_some_and(|d| std::time::Instant::now() > d) {
             return Ok(None);
         }
-        self.candidates_at(seq, base, scope, filter).map(Some)
+        self.replay_candidates(seq, base, scope).map(Some)
     }
     fn history(&self, dn: &str) -> Result<Vec<DirectoryEvent>, StoreError> {
         Ok(self
@@ -2474,6 +2516,56 @@ fn an_as_of_search_is_cut_at_the_time_limit_during_the_replay() {
         )
         .unwrap();
     assert_eq!(end, SearchEnd::Complete);
+}
+
+#[test]
+fn an_as_of_search_with_per_entry_lookups_makes_no_store_call_after_its_deadline() {
+    let limits = SearchLimits {
+        time_limit_ms: 50,
+        ..SearchLimits::default()
+    };
+    let (store, d) = dir_with(|d| d.with_search_limits(limits));
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("k0")).unwrap();
+    for i in 0..1000 {
+        d.add(
+            &a,
+            Entry::new(format!("cn=k{i},ou=groups,dc=x"))
+                .with("objectClass", &["groupOfNames"])
+                .with("member", &["uid=k0,ou=people,dc=x"]),
+        )
+        .unwrap();
+    }
+    let head = store.head().unwrap();
+    let u = d.bind(&c, "uid=k0,ou=people,dc=x", "k0-password").unwrap();
+    // "+" asks for every operational attribute: memberOf and the children counts, each of which
+    // looks the store up once per entry.
+    *store.replay_pause.lock().unwrap() = Some(std::time::Duration::from_millis(2));
+    store.candidate_calls.lock().unwrap().clear();
+    let limit = std::time::Duration::from_millis(50);
+    let started = std::time::Instant::now();
+    let (found, _, end) = d
+        .search_bounded(
+            &u,
+            "dc=x",
+            Scope::Sub,
+            &all(),
+            &["+".to_string()],
+            Some(AsOf::Seq(head)),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(end, SearchEnd::TimeLimit);
+    assert!(found.len() < 1000, "partial: {}", found.len());
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let calls = store.candidate_calls.lock().unwrap().clone();
+    let late = calls
+        .iter()
+        .filter(|t| **t > started + limit + std::time::Duration::from_millis(10))
+        .count();
+    assert_eq!(late, 0, "store calls started after the deadline");
 }
 
 #[test]
