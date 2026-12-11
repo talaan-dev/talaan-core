@@ -94,6 +94,33 @@ pub trait EntryStore: Send + Sync {
     }
     /// The directory as it was right after event `seq`.
     fn entries_at(&self, seq: u64) -> Result<Vec<Entry>, StoreError>;
+    /// Like `candidates_at`, but gives up once `deadline` has passed: `Ok(None)` means the replay
+    /// was cut short (the caller reports a time limit). The default checks the deadline before
+    /// it starts only; a store that replays the log should also check it while it reads.
+    fn candidates_at_until(
+        &self,
+        seq: u64,
+        base: &str,
+        scope: Scope,
+        filter: &Filter,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<Vec<Entry>>, StoreError> {
+        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            return Ok(None);
+        }
+        self.candidates_at(seq, base, scope, filter).map(Some)
+    }
+    /// Like `entries_at`, with the same deadline rule as `candidates_at_until`.
+    fn entries_at_until(
+        &self,
+        seq: u64,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<Vec<Entry>>, StoreError> {
+        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            return Ok(None);
+        }
+        self.entries_at(seq).map(Some)
+    }
     /// Every event that touched `dn` (including renames to or from it), oldest first.
     fn history(&self, dn: &str) -> Result<Vec<DirectoryEvent>, StoreError>;
     fn count(&self) -> Result<u64, StoreError>;

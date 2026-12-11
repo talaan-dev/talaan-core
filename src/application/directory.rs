@@ -1986,20 +1986,29 @@ impl Directory {
         // (the order results are returned in), not the first N the store happens to yield.
         let mut candidates = match at_seq {
             Some(seq) => {
-                if !base.is_empty()
-                    && self
-                        .store
-                        .candidates_at(
-                            seq,
-                            &base,
-                            Scope::Base,
-                            &Filter::Present("objectClass".into()),
-                        )?
-                        .is_empty()
-                {
-                    return Err(DirError::NoSuchObject);
+                // The replay itself is bounded by the deadline: `None` means it was cut short.
+                if !base.is_empty() {
+                    let Some(at_base) = self.store.candidates_at_until(
+                        seq,
+                        &base,
+                        Scope::Base,
+                        &Filter::Present("objectClass".into()),
+                        deadline,
+                    )?
+                    else {
+                        return Ok((Vec::new(), true));
+                    };
+                    if at_base.is_empty() {
+                        return Err(DirError::NoSuchObject);
+                    }
                 }
-                self.store.candidates_at(seq, &base, scope, filter)?
+                match self
+                    .store
+                    .candidates_at_until(seq, &base, scope, filter, deadline)?
+                {
+                    Some(found) => found,
+                    None => return Ok((Vec::new(), true)),
+                }
             }
             None => {
                 if !base.is_empty() && self.store.get(&base)?.is_none() {

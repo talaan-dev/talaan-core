@@ -10,6 +10,8 @@ struct MemStore {
     log: Mutex<Vec<DirectoryEvent>>,
     /// A DN whose `get` fails, to test what happens when the store can't be read.
     fail_get: Mutex<Option<String>>,
+    /// Slow replays: each `candidates_at_until` sleeps this long before it reads.
+    replay_pause: Mutex<Option<std::time::Duration>>,
 }
 
 impl MemStore {
@@ -91,6 +93,22 @@ impl EntryStore for MemStore {
                 .into_values()
                 .collect(),
         )
+    }
+    fn candidates_at_until(
+        &self,
+        seq: u64,
+        base: &str,
+        scope: Scope,
+        filter: &Filter,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<Vec<Entry>>, StoreError> {
+        if let Some(p) = *self.replay_pause.lock().unwrap() {
+            std::thread::sleep(p);
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            return Ok(None);
+        }
+        self.candidates_at(seq, base, scope, filter).map(Some)
     }
     fn history(&self, dn: &str) -> Result<Vec<DirectoryEvent>, StoreError> {
         Ok(self
@@ -2409,6 +2427,53 @@ fn a_search_that_runs_too_long_returns_what_it_found() {
         .unwrap();
     assert_eq!(end, SearchEnd::Complete);
     assert!(all_of_it.len() > 600);
+}
+
+#[test]
+fn an_as_of_search_is_cut_at_the_time_limit_during_the_replay() {
+    let limits = SearchLimits {
+        time_limit_ms: 50,
+        ..SearchLimits::default()
+    };
+    let (store, d) = dir_with(|d| d.with_search_limits(limits));
+    let a = admin();
+    let c = Client::default();
+    d.add(&a, person("r0")).unwrap();
+    let head = store.head().unwrap();
+    let u = d.bind(&c, "uid=r0,ou=people,dc=x", "r0-password").unwrap();
+    // Each replay now takes longer than the limit: the search must stop, not wait for it.
+    *store.replay_pause.lock().unwrap() = Some(std::time::Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let (found, _, end) = d
+        .search_bounded(
+            &u,
+            "dc=x",
+            Scope::Sub,
+            &all(),
+            &[],
+            Some(AsOf::Seq(head)),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(end, SearchEnd::TimeLimit);
+    assert!(found.is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    // The admin is not bounded, so the same as-of search completes.
+    *store.replay_pause.lock().unwrap() = None;
+    let (_, _, end) = d
+        .search_bounded(
+            &a,
+            "dc=x",
+            Scope::Sub,
+            &all(),
+            &[],
+            Some(AsOf::Seq(head)),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(end, SearchEnd::Complete);
 }
 
 #[test]

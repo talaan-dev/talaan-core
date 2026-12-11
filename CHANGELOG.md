@@ -9,6 +9,9 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - Paged searches apply the search time limit and the paged entry cap to every principal, exempt ones included.
   Unpaged searches by exempt principals are unchanged.
+- The search time limit now also covers reading past states: a search as of an earlier point in the log stops at
+  the limit while it replays, not only after the replay has finished. `EntryStore` gains `candidates_at_until` and
+  `entries_at_until`, which take a deadline; their defaults keep the existing methods working for other stores.
 
 ## [0.4.23] - 2026-12-12
 
