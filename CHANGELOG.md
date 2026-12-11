@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Paged searches apply the search time limit and the paged entry cap to every principal, exempt ones included.
+  Unpaged searches by exempt principals are unchanged.
+
 ## [0.4.23] - 2026-12-12
 
 ### Changed

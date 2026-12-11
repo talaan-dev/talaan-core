@@ -262,7 +262,8 @@ pub struct Directory {
 
 /// Bounds on one search by anyone but the directory admin and `exempt` (0 = no bound). Every
 /// logged-in user may read the tree by default, so without them one account could make the
-/// server collect and send every entry, again for each page of a paged search.
+/// server collect and send every entry, again for each page of a paged search. A paged search
+/// is bounded for everyone, exempt principals included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchLimits {
     /// Entries one search returns; past it, the first ones and "size limit exceeded".
@@ -1873,9 +1874,10 @@ impl Directory {
     }
 
     /// [`Directory::search_refs`] within [`SearchLimits`] (the admin and `exempt` are not
-    /// bounded). Returns the entries (at most the limit, or what was found in time), the
-    /// continuation references, and how the search ended. `paged`: the caller pages through the
-    /// whole result, which may then hold up to `max_paged_entries`.
+    /// bounded, unless `paged`). Returns the entries (at most the limit, or what was found in
+    /// time), the continuation references, and how the search ended. `paged`: the caller pages
+    /// through the whole result, which may then hold up to `max_paged_entries`; the time limit
+    /// and that cap apply to every principal.
     #[allow(clippy::too_many_arguments)]
     pub fn search_bounded(
         &self,
@@ -1888,7 +1890,8 @@ impl Directory {
         manage_dsa_it: bool,
         paged: bool,
     ) -> Result<(Vec<Entry>, Vec<String>, SearchEnd), DirError> {
-        let bounded = !self.search_exempt(who);
+        // A paged search is bounded for everyone: each page re-runs the whole search.
+        let bounded = paged || !self.search_exempt(who);
         let lim = &self.search_limits;
         let deadline = (bounded && lim.time_limit_ms > 0).then(|| {
             std::time::Instant::now() + std::time::Duration::from_millis(lim.time_limit_ms)
