@@ -2205,6 +2205,50 @@ fn searches_by_users_are_bounded_and_the_admin_and_exempt_are_not() {
 }
 
 #[test]
+fn a_paged_search_is_capped_for_exempt_principals_and_an_unpaged_one_is_not() {
+    let limits = SearchLimits {
+        max_entries: 3,
+        max_paged_entries: 5,
+        time_limit_ms: 0,
+        exempt: vec!["uid=svc,ou=people,dc=x".into()],
+    };
+    let (_, d) = dir_with(|d| d.with_search_limits(limits));
+    let a = admin();
+    let c = Client::default();
+    for u in ["u0", "svc"] {
+        d.add(&a, person(u)).unwrap();
+    }
+    for i in 1..9 {
+        d.add(
+            &a,
+            Entry::new(format!("cn=g{i},ou=groups,dc=x"))
+                .with("objectClass", &["groupOfNames"])
+                .with("member", &["uid=u0,ou=people,dc=x"])
+                .with("description", &["bounded"]),
+        )
+        .unwrap();
+    }
+    let marked = Filter::Equal("description".into(), "bounded".into());
+    let s = |who: &Principal, paged: bool| {
+        d.search_bounded(who, "dc=x", Scope::Sub, &marked, &[], None, false, paged)
+            .map(|(e, _, end)| (e.len(), end))
+    };
+    let svc = d
+        .bind(&c, "uid=svc,ou=people,dc=x", "svc-password")
+        .unwrap();
+    // Exempt and paged: cut at max_paged_entries.
+    assert_eq!(s(&svc, true).unwrap(), (5, SearchEnd::SizeLimit));
+    assert_eq!(s(&a, true).unwrap(), (5, SearchEnd::SizeLimit));
+    // Exempt and unpaged: not bounded, as before.
+    assert_eq!(s(&svc, false).unwrap(), (8, SearchEnd::Complete));
+    assert_eq!(s(&a, false).unwrap(), (8, SearchEnd::Complete));
+    // Not exempt: paged is capped at 5, unpaged at 3, as before.
+    let u = d.bind(&c, "uid=u0,ou=people,dc=x", "u0-password").unwrap();
+    assert_eq!(s(&u, true).unwrap(), (5, SearchEnd::SizeLimit));
+    assert_eq!(s(&u, false).unwrap(), (3, SearchEnd::SizeLimit));
+}
+
+#[test]
 fn a_capped_search_returns_the_first_entries_in_dn_order() {
     // The store yields DNs in lexicographic order; results sort by DN length, then DN. The
     // long CNs come first in the store and last in the sort, so a cap taken in store order
@@ -2359,9 +2403,9 @@ fn a_search_that_runs_too_long_returns_what_it_found() {
         d.search(&u, "dc=x", Scope::Sub, &all(), &[], None),
         Err(DirError::Unwilling(m)) if m.contains("too long")
     ));
-    // The admin is not bounded.
+    // The admin is not bounded (unpaged; a paged search is bounded for everyone).
     let (all_of_it, _, end) = d
-        .search_bounded(&a, "dc=x", Scope::Sub, &all(), &[], None, false, true)
+        .search_bounded(&a, "dc=x", Scope::Sub, &all(), &[], None, false, false)
         .unwrap();
     assert_eq!(end, SearchEnd::Complete);
     assert!(all_of_it.len() > 600);
