@@ -6,9 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.24] - 2026-12-12
+
 ### Changed
 - Paged searches apply the search time limit and the paged entry cap to every principal, exempt ones included.
   Unpaged searches by exempt principals are unchanged.
+- The search time limit now also covers reading past states: a search as of an earlier point in the log stops at the
+  limit while it reads, not only after the read has finished, including the per-entry lookups behind `memberOf` and
+  the children counts. The time limit applies to non-exempt principals and to every paged search; unpaged searches by
+  exempt principals are unchanged. `EntryStore` gains `candidates_at_until` and `entries_at_until`, which take a
+  deadline and return `None` when the read was cut short. A store that overrides them keeps the bound while it reads.
+  The default implementations check the deadline only before they call the existing methods, so a store that keeps
+  the defaults is bounded only at the start of each read.
 
 ## [0.4.23] - 2026-12-12
 
