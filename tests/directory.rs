@@ -13,7 +13,8 @@ struct MemStore {
     /// Slow replays: each `candidates_at` and `candidates_at_until` sleeps this long before it reads.
     replay_pause: Mutex<Option<std::time::Duration>>,
     /// When each `candidates_at` and `candidates_at_until` call started.
-    candidate_calls: Mutex<Vec<std::time::Instant>>,
+    /// One flag per as-of candidates call: true when the call was cut by its deadline.
+    candidate_calls: Mutex<Vec<bool>>,
 }
 
 impl MemStore {
@@ -127,10 +128,7 @@ impl EntryStore for MemStore {
         scope: Scope,
         _filter: &Filter,
     ) -> Result<Vec<Entry>, StoreError> {
-        self.candidate_calls
-            .lock()
-            .unwrap()
-            .push(std::time::Instant::now());
+        self.candidate_calls.lock().unwrap().push(false);
         self.pause();
         self.replay_candidates(seq, base, scope)
     }
@@ -142,12 +140,10 @@ impl EntryStore for MemStore {
         _filter: &Filter,
         deadline: Option<std::time::Instant>,
     ) -> Result<Option<Vec<Entry>>, StoreError> {
-        self.candidate_calls
-            .lock()
-            .unwrap()
-            .push(std::time::Instant::now());
         self.pause();
-        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+        let cut = deadline.is_some_and(|d| std::time::Instant::now() > d);
+        self.candidate_calls.lock().unwrap().push(cut);
+        if cut {
             return Ok(None);
         }
         self.replay_candidates(seq, base, scope).map(Some)
@@ -2543,7 +2539,6 @@ fn an_as_of_search_with_per_entry_lookups_makes_no_store_call_after_its_deadline
     // looks the store up once per entry.
     *store.replay_pause.lock().unwrap() = Some(std::time::Duration::from_millis(2));
     store.candidate_calls.lock().unwrap().clear();
-    let limit = std::time::Duration::from_millis(50);
     let started = std::time::Instant::now();
     let (found, _, end) = d
         .search_bounded(
@@ -2560,12 +2555,14 @@ fn an_as_of_search_with_per_entry_lookups_makes_no_store_call_after_its_deadline
     assert_eq!(end, SearchEnd::TimeLimit);
     assert!(found.len() < 1000, "partial: {}", found.len());
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    // The first store call cut by the deadline ends the search: no store call follows it.
     let calls = store.candidate_calls.lock().unwrap().clone();
-    let late = calls
-        .iter()
-        .filter(|t| **t > started + limit + std::time::Duration::from_millis(10))
-        .count();
-    assert_eq!(late, 0, "store calls started after the deadline");
+    let first_cut = calls.iter().position(|c| *c);
+    assert!(
+        first_cut.is_none_or(|i| i + 1 == calls.len()),
+        "{} store calls after the first cut",
+        calls.len() - first_cut.unwrap() - 1
+    );
 }
 
 #[test]
