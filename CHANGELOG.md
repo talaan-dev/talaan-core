@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
+- `userAccountControl`, `primaryGroupID`, `sAMAccountType` and `groupType` are in the schema with the INTEGER
+  syntax and integer matching: `0512` matches `512`, and `>=` and `<=` compare them as numbers. Writes of a
+  non-integer value to them are refused. `-0` is no longer an integer: writes of it to integer attributes are
+  refused, and a stored `-0` no longer matches `0`.
 - Filter equality, `>=`, `<=`, substrings and the compare operation follow each attribute's matching rule
   (RFC 4517, RFC 4518). Integers compare by value: `01000`, `+1000` and ` 1000` match `1000`, and `>=` compares
   them as numbers. DNs compare as normalised DNs: spacing, case, escapes and the order of the parts of a
