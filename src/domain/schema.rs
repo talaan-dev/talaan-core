@@ -61,7 +61,10 @@ pub fn syntax_of(attr: &str) -> Option<Syntax> {
 
 fn valid(syntax: Syntax, v: &str) -> bool {
     match syntax {
-        Syntax::Integer => v.trim().parse::<i64>().is_ok(),
+        // Also a canonical integer, so every value written here has a matching form (`-0` is not one).
+        Syntax::Integer => {
+            v.trim().parse::<i64>().is_ok() && super::matching::Rule::Integer.canonical(v).is_some()
+        }
         Syntax::Dn => dn::normalize(v).is_ok(),
         // RFC 4517 §3.3.13: YYYYMMDDHH[MM[SS]][(.|,)fraction](Z|+hhmm|-hhmm).
         Syntax::GeneralizedTime => {

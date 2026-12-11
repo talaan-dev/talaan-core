@@ -622,6 +622,53 @@ mod tests {
     }
 
     #[test]
+    fn ad_integer_attributes_match_and_order_by_value() {
+        let uac = |v: &str| Entry::new("cn=u,dc=x").with("userAccountControl", &[v]);
+        let e = uac("512");
+        assert!(parse("(userAccountControl=0512)").unwrap().matches(&e));
+        assert!(parse("(userAccountControl=512)").unwrap().matches(&e));
+        assert!(!parse("(userAccountControl=513)").unwrap().matches(&e));
+        assert!(parse("(userAccountControl>=511)").unwrap().matches(&e));
+        assert!(!parse("(userAccountControl>=513)").unwrap().matches(&e));
+        assert!(parse("(userAccountControl<=0513)").unwrap().matches(&e));
+        // Numeric, not text: "9" is below "10", and a negative value is below zero.
+        assert!(
+            !parse("(userAccountControl>=10)")
+                .unwrap()
+                .matches(&uac("9"))
+        );
+        assert!(
+            parse("(userAccountControl<=-1)")
+                .unwrap()
+                .matches(&uac("-2"))
+        );
+        assert!(
+            !parse("(userAccountControl>=-1)")
+                .unwrap()
+                .matches(&uac("-2"))
+        );
+        assert!(
+            parse("(userAccountControl=-02)")
+                .unwrap()
+                .matches(&uac("-2"))
+        );
+        // Not an integer, and `-0` (RFC 4517: zero has no sign): Undefined, so NOT of them matches nothing.
+        for bad in ["abc", "-0", "1x"] {
+            let f = parse(&format!("(userAccountControl={bad})")).unwrap();
+            assert_eq!(f.eval(&e), None, "{bad}");
+            assert!(
+                !parse(&format!("(!(userAccountControl={bad}))"))
+                    .unwrap()
+                    .matches(&e)
+            );
+            let o = parse(&format!("(userAccountControl>={bad})")).unwrap();
+            assert_eq!(o.eval(&e), None, "{bad}");
+        }
+        // A stored `-0` never matches, as the write path would now refuse it.
+        assert!(!parse("(userAccountControl=0)").unwrap().matches(&uac("-0")));
+    }
+
+    #[test]
     fn unique_member_matches_by_dn_through_filters() {
         let e = Entry::new("cn=g,dc=x").with("uniqueMember", &["uid=a,dc=x"]);
         assert!(parse("(uniqueMember=UID=A,DC=X)").unwrap().matches(&e));
