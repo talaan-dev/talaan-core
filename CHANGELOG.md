@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.23] - 2026-12-12
+
 ### Changed
 - `userAccountControl`, `primaryGroupID`, `sAMAccountType` and `groupType` are in the schema with the INTEGER
   syntax and integer matching: `0512` matches `512`, and `>=` and `<=` compare them as numbers. Writes of a
@@ -36,6 +38,9 @@ All notable changes to this project are documented here. The format follows
 - Release this together with talaan-store-redb LAYOUT 4, which rebuilds the index keys by rule on first start.
   Core alone with the old store can drop a match on an indexed attribute: a stored `01000` is not found by
   `(uidNumber=1000)`. Do not tag or release one without the other.
+
+### Security
+- Updated serde_json to 1.0.157, which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
 
 ## [0.4.22] - 2026-12-07
 
