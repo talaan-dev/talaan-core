@@ -472,6 +472,32 @@ pub const ATTRIBUTE_TYPES: &[At] = &[
         DIR_STRING,
         CASE_IGNORE,
     ),
+    // Active Directory integer attributes (MS-ADTS), with the integer matching rule: `0512` is `512`,
+    // and ordering is numeric. Stored as written; the rule applies to filters and compare.
+    one(at(
+        "1.2.840.113556.1.4.8",
+        "userAccountControl",
+        INTEGER,
+        INTEGER_MATCH,
+    )),
+    one(at(
+        "1.2.840.113556.1.4.98",
+        "primaryGroupID",
+        INTEGER,
+        INTEGER_MATCH,
+    )),
+    one(at(
+        "1.2.840.113556.1.4.302",
+        "sAMAccountType",
+        INTEGER,
+        INTEGER_MATCH,
+    )),
+    one(at(
+        "1.2.840.113556.1.4.750",
+        "groupType",
+        INTEGER,
+        INTEGER_MATCH,
+    )),
     // RFC 2307 (NIS / POSIX).
     one(at("1.3.6.1.1.1.1.0", "uidNumber", INTEGER, INTEGER_MATCH)),
     one(at("1.3.6.1.1.1.1.1", "gidNumber", INTEGER, INTEGER_MATCH)),
@@ -1325,5 +1351,14 @@ mod tests {
             "{unique}"
         );
         assert!(line("2.5.4.3").contains("SUBSTR caseIgnoreSubstringsMatch"));
+        let uac = line("1.2.840.113556.1.4.8");
+        assert!(
+            uac.contains("EQUALITY integerMatch ORDERING integerOrderingMatch"),
+            "{uac}"
+        );
+        assert!(
+            uac.contains("SYNTAX 1.3.6.1.4.1.1466.115.121.1.27"),
+            "{uac}"
+        );
     }
 }

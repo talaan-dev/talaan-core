@@ -214,7 +214,9 @@ fn piece(s: &str, at: Piece, fold_case: bool) -> String {
 }
 
 /// Integer (RFC 4517 3.3.16): optional sign and digits, surrounding spaces allowed as the schema
-/// check allows them. Stored without leading zeros, so there is no overflow.
+/// check allows them. Leading zeros and a leading `+` are accepted on input (as before) and not
+/// kept. Zero has no sign, so `-0` and `-00` are not integers. Stored without leading zeros, so
+/// there is no overflow.
 fn integer(raw: &str) -> Option<String> {
     let s = raw.trim();
     let (neg, digits) = match s.as_bytes().first() {
@@ -227,7 +229,7 @@ fn integer(raw: &str) -> Option<String> {
     }
     let d = digits.trim_start_matches('0');
     if d.is_empty() {
-        return Some("0".to_string());
+        return (!neg).then(|| "0".to_string());
     }
     Some(if neg { format!("-{d}") } else { d.to_string() })
 }
@@ -511,7 +513,9 @@ mod tests {
         assert!(eq(Rule::Integer, "01000", "1000"));
         assert!(eq(Rule::Integer, " 1000", "1000"));
         assert!(eq(Rule::Integer, "+1000", "1000"));
-        assert!(eq(Rule::Integer, "-0", "0"));
+        assert!(!eq(Rule::Integer, "-0", "0"));
+        assert_eq!(Rule::Integer.canonical("-00"), None);
+        assert_eq!(Rule::Integer.canonical("0"), Some("0".to_string()));
         assert_eq!(compare(Rule::Integer, "9", "10"), Some(Less));
         assert_eq!(compare(Rule::Integer, " 5", "-7"), Some(Greater));
         let big = "1234567890123456789012345";
@@ -521,6 +525,33 @@ mod tests {
             Some(Less)
         );
         assert_eq!(Rule::Integer.canonical("12a"), None);
+        assert_eq!(Rule::Integer.canonical(""), None);
+        assert_eq!(Rule::Integer.canonical("-"), None);
+    }
+
+    #[test]
+    fn ad_integer_attributes_use_the_integer_rule() {
+        for name in [
+            "userAccountControl",
+            "USERACCOUNTCONTROL",
+            "primaryGroupID",
+            "sAMAccountType",
+            "groupType",
+        ] {
+            assert_eq!(rules_for(name), Rule::Integer, "{name}");
+        }
+        assert_eq!(ordering_rule("userAccountControl"), Some(Rule::Integer));
+        assert!(eq(rules_for("userAccountControl"), "0512", "512"));
+        assert!(eq(rules_for("primaryGroupID"), "-0002", "-2"));
+        assert_eq!(
+            compare(rules_for("userAccountControl"), "-2", "-1"),
+            Some(Less)
+        );
+        assert_eq!(
+            compare(rules_for("userAccountControl"), "9", "10"),
+            Some(Less)
+        );
+        assert_eq!(compare(rules_for("userAccountControl"), "abc", "1"), None);
     }
 
     #[test]
@@ -656,7 +687,7 @@ mod tests {
         let samples = [
             (
                 schema::Syntax::Integer,
-                vec!["1000", " 1000", "+1000", "-0", "01000"],
+                vec!["1000", " 1000", "+1000", "-5", "01000"],
             ),
             (
                 schema::Syntax::GeneralizedTime,
