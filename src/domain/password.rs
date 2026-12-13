@@ -875,7 +875,7 @@ impl PasswordPolicy {
                 "password policy: min_length must be at least 1 and at most max_length".into(),
             );
         }
-        // Room for every required class, and for a generated password that can meet them (LOW-37).
+        // Room for every required class, and for a generated password that can meet them.
         if self.max_length < 8 {
             return Err("password policy: max_length must be at least 8".into());
         }
@@ -1009,7 +1009,7 @@ mod policy_tests {
             ..Argon2Cost::MIN
         };
         assert!(configure_argon2(weak).is_err());
-        // Too short for every class, or for a generated password (LOW-37).
+        // Too short for every class, or for a generated password.
         let tiny = PasswordPolicy {
             min_length: 3,
             max_length: 3,

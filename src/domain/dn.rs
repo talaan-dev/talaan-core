@@ -182,7 +182,7 @@ mod tests {
         assert!(rebase("uid=a,dc=y", "ou=people,dc=x", "dc=z").is_none());
     }
 
-    /// Captured from main before the matching change: `normalize` must not change (design B1).
+    /// Captured from main before the matching change: `normalize` must not change.
     #[test]
     fn normalize_golden_table() {
         let table: &[(&str, Option<&str>)] = &[

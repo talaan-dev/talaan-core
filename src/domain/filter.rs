@@ -74,7 +74,7 @@ fn values<'a>(e: &'a Entry, attr: &str) -> &'a [String] {
     e.get(attr).unwrap_or(&[])
 }
 
-/// Ordering for an attribute with no ordering rule (decision 2 in the design): compare as
+/// Ordering for an attribute with no ordering rule: compare as
 /// integers when both sides parse, else case-insensitively as text.
 fn order(a: &str, b: &str) -> Ordering {
     match (a.parse::<i64>(), b.parse::<i64>()) {
