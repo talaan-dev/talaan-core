@@ -1974,7 +1974,7 @@ fn a_follower_forwards_writes_to_the_leader() {
 
     // A helpdesk reset on the follower goes to the leader as Password Modify with the real
     // principal: the leader checks the rights and hashes it as a non-admin, so a value that
-    // looks like a weak hash is stored as an Argon2 hash of that text (Patrick), and pwdReset
+    // looks like a weak hash is stored as an Argon2 hash of that text, and pwdReset
     // is set in the same write.
     follower.add(&admin(), person("hd")).unwrap();
     follower.add(&admin(), person("vic")).unwrap();
@@ -4182,7 +4182,7 @@ fn imported_hashes_are_not_resets_even_with_must_change_after_reset() {
 
 #[test]
 fn after_a_reset_the_change_must_be_a_real_one() {
-    // Security review MEDIUM-2: a must-change user can't "change" to the password they were given.
+    // A must-change user can't "change" to the password they were given.
     let (_, d) = dir_with(|d| d.with_enforce_must_change(true));
     let a = admin();
     let c = Client::default();
@@ -4209,7 +4209,7 @@ fn after_a_reset_the_change_must_be_a_real_one() {
 
 #[test]
 fn a_forwarded_reset_by_a_must_change_user_is_refused_on_the_leader() {
-    // Security review LOW-1: the leader re-checks, not only the follower that forwarded it.
+    // The leader re-checks, not only the follower that forwarded it.
     let (_, d) = dir_with(|d| d.with_enforce_must_change(true));
     let a = admin();
     d.add(&a, person("hal")).unwrap();
@@ -4235,7 +4235,7 @@ fn a_forwarded_reset_by_a_must_change_user_is_refused_on_the_leader() {
 
 #[test]
 fn forbid_uid_sees_a_uid_changed_in_the_same_modify() {
-    // Security review LOW-4: the names come from the entry as the whole modify leaves it.
+    // The names come from the entry as the whole modify leaves it.
     let (_, d) = dir_with(|d| {
         d.with_password_policy(talaan_core::PasswordPolicy {
             min_length: 8,
@@ -4264,7 +4264,7 @@ fn forbid_uid_sees_a_uid_changed_in_the_same_modify() {
 
 #[test]
 fn protected_attributes_by_oid_are_refused_and_old_values_stay_hidden() {
-    // Security review LOW-5 (rated MEDIUM): by number, userPassword was stored in clear text and
+    // By number, userPassword was stored in clear text and
     // readable, and the lock and pwdReset attributes slipped past their rules.
     let (store, d) = dir_with(|d| d);
     let a = admin();
@@ -4359,7 +4359,7 @@ impl talaan_core::Observer for Skipped {
 
 #[test]
 fn a_hash_too_costly_to_check_is_counted_and_warned_about() {
-    // Kyle: a login failing silently like a wrong password is a support trap.
+    // A login failing silently like a wrong password is a support trap.
     let seen = Arc::new(Skipped::default());
     let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
     let w = warnings.clone();
@@ -4408,7 +4408,7 @@ fn a_hash_too_costly_to_check_is_counted_and_warned_about() {
 
 #[test]
 fn replicated_and_restored_events_lose_values_under_protected_oids() {
-    // Security review N1: a restore or a replica replays events an older server wrote, when
+    // A restore or a replica replays events an older server wrote, when
     // values under a protected attribute's OID weren't refused yet.
     let (store, d) = dir_with(|d| d);
     let mut e = Entry::new("uid=old,ou=people,dc=x")

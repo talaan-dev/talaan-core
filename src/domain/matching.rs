@@ -421,7 +421,7 @@ fn trim_value(v: &str) -> &str {
     &v[..end]
 }
 
-/// The DN canonical form, for matching only (design 2.2.3). Attribute names are lower-cased,
+/// The DN canonical form, for matching only. Attribute names are lower-cased,
 /// RDN values are unescaped and folded by their attribute's rule, multi-valued RDNs are sorted,
 /// and the result is escaped again. Accepts every string `dn::normalize` accepts.
 pub fn dn_key(raw: &str) -> Option<String> {

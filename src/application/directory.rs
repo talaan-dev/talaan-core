@@ -437,8 +437,8 @@ fn check_pwd_reset(e: &Entry) -> Result<(), DirError> {
 
 /// Drops values stored under a protected attribute's numeric OID (`2.5.4.35` for userPassword,
 /// and the pwdReset and lock OIDs) from an event about to be imported as is: a restore or a
-/// replica replays events written by an older server, which didn't refuse them (security
-/// review N1). Returns how many attributes it dropped.
+/// replica replays events written by an older server, which didn't refuse them.
+/// Returns how many attributes it dropped.
 pub fn drop_protected_oids(ev: &mut DirectoryEvent) -> usize {
     let Some(e) = ev.entry.as_mut() else {
         return 0;
@@ -451,7 +451,7 @@ pub fn drop_protected_oids(ev: &mut DirectoryEvent) -> usize {
     before - e.attrs.len()
 }
 
-/// The protected attributes' numeric OIDs, refused as attribute names (security review LOW-5).
+/// The protected attributes' numeric OIDs, refused as attribute names.
 const PROTECTED_OIDS: &[(&str, &str)] = &[
     ("2.5.4.35", "userPassword"),
     ("1.3.6.1.4.1.42.2.27.8.1.22", "pwdReset"),
@@ -495,7 +495,7 @@ fn hash_passwords(
         .into_iter()
         .map(|v| match password::scheme(&v) {
             // An imported hash asking for more than the Argon2 ceiling: refused, or every login
-            // to that account would allocate it (Patrick).
+            // to that account would allocate it.
             Some(_) if admin && !password::within_cost_limits(&v) => Err(DirError::AttributeError(
                 "userPassword: an {ARGON2} hash above the cost limits (memory 1 GiB, 10 iterations, 16 lanes)"
                     .into(),
@@ -602,7 +602,7 @@ pub fn select(entry: &Entry, attrs: &[String]) -> Entry {
 /// if the policy's minimum is higher, fewer if its maximum is lower), drawn again until it meets
 /// the policy, at most 1000 times: it draws from base64url, so the "other" class comes only from
 /// `-` and `_` (about one draw in two has one at 24 characters), and the cap turns a policy it
-/// can't meet into an error instead of a thread spinning forever (LOW-37, Patrick).
+/// can't meet into an error instead of a thread spinning forever.
 fn generate_password(
     policy: &password::PasswordPolicy,
     names: &[String],
@@ -2330,7 +2330,7 @@ impl Directory {
     /// It unlocks only what reading everything already gives (the change feed, admin views).
     /// Whatever is the configured admin's alone (export and backup, unlocking accounts, cluster
     /// membership, limit exemptions, config) keeps its admin check and never calls this, or a
-    /// write-everything rule would quietly become full admin (Patrick). A test pins its callers.
+    /// write-everything rule would quietly become full admin. A test pins its callers.
     pub fn is_directory_manager(&self, who: &Principal) -> bool {
         match who {
             Principal::Admin(_) => true,

@@ -1,4 +1,4 @@
-//! The password-check memory budget (security review MEDIUM-1). Its own test binary: the Argon2
+//! The password-check memory budget. Its own test binary: the Argon2
 //! cost and the gate are set once per process.
 use std::time::{Duration, Instant};
 use talaan_core::domain::password::{
